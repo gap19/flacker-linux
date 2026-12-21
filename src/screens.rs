@@ -155,12 +155,12 @@ impl Ui {
         };
         if let Some(key) = key {
             if let Some(source) = requested.filter(|a| a.key == key) {
-                self.motion.pending.replace(Some(source));
+                self.motion.stage(source);
             } else if let Some(picture) = crate::motion::find_cover(self.content.upcast_ref(), &key)
             {
-                self.motion
-                    .pending
-                    .replace(self.motion.anchor(key, &picture));
+                if let Some(anchor) = self.motion.anchor(key, &picture) {
+                    self.motion.stage(anchor);
+                }
             }
         }
         if matches!(view, View::Albums | View::Artist(_) | View::Recent) {
@@ -494,6 +494,7 @@ impl Ui {
     }
     pub(super) fn album_grid(&self, albums: Vec<Rc<Album>>) {
         if albums.is_empty() {
+            self.motion.cancel();
             self.empty(
                 if self.scanning.get() {
                     "Setting up the shelf"
@@ -508,6 +509,16 @@ impl Ui {
             );
             return;
         }
+        let view = self.view.borrow();
+        let query = self.query.borrow();
+        let wait_scroll = self
+            .album_positions
+            .borrow()
+            .iter()
+            .find(|(v, q, _)| *v == *view && *q == *query)
+            .is_some_and(|(_, _, pos)| *pos > 0.5);
+        drop(query);
+        drop(view);
         let grid = crate::album_grid::build(
             albums,
             self.art.clone(),
@@ -516,6 +527,7 @@ impl Ui {
             self.settings.borrow().experience.cover_size,
             self.short_grid.get(),
             self.motion.clone(),
+            wait_scroll,
         );
         let scroll = scrolled(&grid);
         self.remember_scroll(&scroll);
@@ -724,11 +736,19 @@ impl Ui {
         button.set_child(Some(&sleeve));
         button.set_tooltip_text(Some("Explore the album"));
         button.update_property(&[gtk::accessible::Property::Label("Explore the album")]);
-        connect(
-            &button,
-            &self.sender,
-            Command::View(View::Album(album.key.clone())),
-        );
+        {
+            let key = album.key.clone();
+            let s = self.sender.clone();
+            let m = self.motion.clone();
+            let pic = picture.downgrade();
+            button.connect_clicked(move |_| {
+                m.from_feature.set(true);
+                if let Some(p) = pic.upgrade() {
+                    m.requested.replace(m.anchor(key.clone(), &p));
+                }
+                let _ = s.send(Command::View(View::Album(key.clone())));
+            });
+        }
         body.append(&button);
         let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
         info.set_hexpand(true);
@@ -740,19 +760,29 @@ impl Ui {
         title.set_tooltip_text(Some(&album.title));
         info.append(&title);
         body.append(&info);
-        let explore = action(
-            "Explore the album",
-            "view-reveal-symbolic",
-            &self.sender,
-            Command::View(View::Album(album.key.clone())),
-        );
+        let explore = action_button("Explore the album", "view-reveal-symbolic");
+        {
+            let key = album.key.clone();
+            let s = self.sender.clone();
+            let m = self.motion.clone();
+            let pic = picture.downgrade();
+            explore.connect_clicked(move |_| {
+                m.from_feature.set(true);
+                if let Some(p) = pic.upgrade() {
+                    m.requested.replace(m.anchor(key.clone(), &p));
+                }
+                let _ = s.send(Command::View(View::Album(key.clone())));
+            });
+        }
         explore.add_css_class("feature-explore");
         explore.set_valign(gtk::Align::Center);
         body.append(&explore);
         let stage = crate::scene::Stage::new(&body, &picture);
         stage.add_css_class("collection-stage");
         slot.append(&stage);
-        self.motion.arrive(album.key.clone(), &picture, 2);
+        if self.motion.from_feature.replace(false) {
+            self.motion.arrive(album.key.clone(), &picture, false);
+        }
     }
     pub(super) fn album_page(&self, a: &Album) {
         let Some(t) = a.tracks.first() else { return };
@@ -901,7 +931,7 @@ impl Ui {
         stage.add_css_class("album-stage");
         stage.set_vexpand(true);
         self.content.append(&stage);
-        self.motion.arrive(a.key.clone(), &cover, 2);
+        self.motion.arrive(a.key.clone(), &cover, false);
         crate::scene::reveal(&repertoire);
         // Keyboard users start at Back, unless they are typing a search.
         let typing = gtk::prelude::GtkWindowExt::focus(&self.window)

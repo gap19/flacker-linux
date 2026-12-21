@@ -1540,6 +1540,7 @@ impl Ui {
                     View::Album(_) | View::Now | View::Recent
                 );
                 if page && !q.is_empty() {
+                    self.rendered_view.replace(View::Albums);
                     self.view.replace(View::Albums);
                 }
                 self.query.replace(q);

@@ -816,14 +816,10 @@ impl Ui {
         area.set_draw_func(move |_, cr, width, _| {
             let values = s_draw.get();
             let (holds, _) = h_draw.get();
-            let dark = adw::StyleManager::default().is_dark();
+            // The meter sits inside the dark glass listening panel on both themes.
             for c in 0..2 {
                 let y = 10. + c as f64 * 28.;
-                if dark {
-                    cr.set_source_rgba(0.68, 0.74, 0.75, 0.9);
-                } else {
-                    cr.set_source_rgba(0.28, 0.36, 0.39, 0.9);
-                }
+                cr.set_source_rgba(0.76, 0.83, 0.85, 0.92);
                 cr.select_font_face(
                     "Source Sans 3",
                     gtk::cairo::FontSlant::Normal,
@@ -844,20 +840,12 @@ impl Ui {
                         hold_db >= threshold && hold_db < threshold + 60. / 32. && holds[c] > 0.001;
                     if on || peak_hit || hold_hit {
                         if segment > 28 {
-                            if dark {
-                                cr.set_source_rgb(0.90, 0.62, 0.36);
-                            } else {
-                                cr.set_source_rgb(0.72, 0.32, 0.14);
-                            }
-                        } else if dark {
-                            cr.set_source_rgb(0.45, 0.77, 0.78);
+                            cr.set_source_rgb(0.90, 0.62, 0.36);
                         } else {
-                            cr.set_source_rgb(0.18, 0.48, 0.54);
+                            cr.set_source_rgb(0.45, 0.77, 0.78);
                         }
-                    } else if dark {
-                        cr.set_source_rgba(0.68, 0.74, 0.75, 0.14);
                     } else {
-                        cr.set_source_rgba(0.28, 0.36, 0.39, 0.16);
+                        cr.set_source_rgba(0.68, 0.74, 0.75, 0.16);
                     }
                     cr.rectangle(
                         24. + segment as f64 * span / 32.,

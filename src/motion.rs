@@ -27,10 +27,24 @@ mod imp {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             if let Some((image, bounds)) = self.frame.borrow().as_ref() {
                 let rect = super::contain(image, bounds);
+                let rounded = gtk::gsk::RoundedRect::from_rect(rect, 2.);
+                snapshot.append_outset_shadow(
+                    &rounded,
+                    &gdk::RGBA::new(0., 0., 0., 0.26),
+                    0.,
+                    8.,
+                    0.,
+                    19.,
+                );
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(rect.x(), rect.y()));
                 image.snapshot(snapshot, rect.width() as f64, rect.height() as f64);
                 snapshot.restore();
+                snapshot.append_border(
+                    &rounded,
+                    &[1., 1., 1., 1.],
+                    &[gdk::RGBA::new(0.5, 0.56, 0.58, 0.22); 4],
+                );
             }
         }
     }
@@ -183,6 +197,20 @@ impl SlideRow {
     }
 }
 
+fn set_cover_opacity(picture: &gtk::Picture, opacity: f64) {
+    picture.set_opacity(opacity);
+    picture.queue_draw();
+    let mut parent = picture.parent();
+    for _ in 0..3 {
+        let Some(p) = parent else { break };
+        p.queue_draw();
+        if p.is::<crate::scene::Sleeve>() {
+            break;
+        }
+        parent = p.parent();
+    }
+}
+
 #[derive(Default)]
 pub struct Motion {
     pub layer: CoverMotion,
@@ -190,23 +218,42 @@ pub struct Motion {
     pub requested: RefCell<Option<Anchor>>,
     generation: Cell<u64>,
     animation: RefCell<Option<adw::TimedAnimation>>,
-    hidden: RefCell<Option<glib::WeakRef<gtk::Picture>>>,
+    hidden: RefCell<Vec<glib::WeakRef<gtk::Picture>>>,
+    claimed: Cell<bool>,
+    pub from_feature: Cell<bool>,
     pub started: Cell<u32>,
     pub completed: Cell<u32>,
 }
 impl Motion {
     pub fn cancel(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
+        self.claimed.set(false);
         if let Some(a) = self.animation.take() {
             a.pause();
         }
-        if let Some(w) = self.hidden.take().and_then(|w| w.upgrade()) {
-            w.set_opacity(1.);
+        for weak in self.hidden.borrow_mut().drain(..) {
+            if let Some(w) = weak.upgrade() {
+                set_cover_opacity(&w, 1.);
+            }
         }
         self.layer.imp().frame.take();
         self.layer.queue_draw();
         self.pending.take();
         self.requested.take();
+    }
+    /// Pin the outgoing cover on the overlay immediately so there is no blank frame
+    /// while the destination view is laid out.
+    pub fn stage(&self, anchor: Anchor) {
+        if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+            return;
+        }
+        self.claimed.set(false);
+        self.layer
+            .imp()
+            .frame
+            .replace(Some((anchor.image.clone(), anchor.bounds)));
+        self.pending.replace(Some(anchor));
+        self.layer.queue_draw();
     }
     pub fn anchor(&self, key: String, picture: &gtk::Picture) -> Option<Anchor> {
         if !picture.is_mapped() {
@@ -229,18 +276,28 @@ impl Motion {
     }
     pub fn animate(self: &std::rc::Rc<Self>, from: Anchor, picture: &gtk::Picture, duration: u32) {
         if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+            self.cancel();
             return;
         }
-        let Some(to) = picture.compute_bounds(&self.layer) else {
+        let Some(initial_to) = picture.compute_bounds(&self.layer) else {
+            self.cancel();
             return;
         };
-        if to.width() <= 0. || to.height() <= 0. {
+        if initial_to.width() <= 0. || initial_to.height() <= 0. {
+            self.cancel();
             return;
         }
         self.started.set(self.started.get() + 1);
         let size = (self.layer.width(), self.layer.height());
-        self.hidden.replace(Some(picture.downgrade()));
-        picture.set_opacity(0.);
+        {
+            let mut hidden = self.hidden.borrow_mut();
+            if !hidden.iter().any(|w| w.upgrade().as_ref() == Some(picture)) {
+                hidden.push(picture.downgrade());
+            }
+        }
+        set_cover_opacity(picture, 0.);
+        let dest = picture.downgrade();
+        let last_to = Cell::new(initial_to);
         let weak = std::rc::Rc::downgrade(self);
         let target = adw::CallbackAnimationTarget::new(move |v| {
             if let Some(m) = weak.upgrade() {
@@ -248,6 +305,17 @@ impl Motion {
                     m.cancel();
                     return;
                 }
+                let (to, image) = if let Some(p) = dest.upgrade().filter(|p| p.is_mapped()) {
+                    let b = p
+                        .compute_bounds(&m.layer)
+                        .filter(|r| r.width() > 0. && r.height() > 0.)
+                        .inspect(|r| last_to.set(*r))
+                        .unwrap_or_else(|| last_to.get());
+                    let img = p.paintable().unwrap_or_else(|| from.image.clone());
+                    (b, img)
+                } else {
+                    (last_to.get(), from.image.clone())
+                };
                 let t = v as f32;
                 let lerp = |a, b| a + (b - a) * t;
                 let rect = graphene::Rect::new(
@@ -256,15 +324,12 @@ impl Motion {
                     lerp(from.bounds.width(), to.width()),
                     lerp(from.bounds.height(), to.height()),
                 );
-                m.layer
-                    .imp()
-                    .frame
-                    .replace(Some((from.image.clone(), rect)));
+                m.layer.imp().frame.replace(Some((image, rect)));
                 m.layer.queue_draw();
             }
         });
         let a = adw::TimedAnimation::new(&self.layer, 0., 1., duration, target);
-        a.set_easing(adw::Easing::EaseInOutCubic);
+        a.set_easing(adw::Easing::EaseOutCubic);
         a.set_follow_enable_animations_setting(true);
         let weak = std::rc::Rc::downgrade(self);
         a.connect_done(move |_| {
@@ -276,15 +341,33 @@ impl Motion {
         self.animation.replace(Some(a.clone()));
         a.play();
     }
-    /// Await allocation and scroll restoration, bounded to twelve frame cycles.
-    pub fn arrive(self: &std::rc::Rc<Self>, key: String, picture: &gtk::Picture, frames: u8) {
-        if !self.pending.borrow().as_ref().is_some_and(|a| a.key == key) {
+    /// Hide the destination immediately and begin flying once its bounds are ready
+    /// (waiting briefly for scroll restoration only when returning to a scrolled grid).
+    pub fn arrive(
+        self: &std::rc::Rc<Self>,
+        key: String,
+        picture: &gtk::Picture,
+        wait_scroll: bool,
+    ) {
+        if self.claimed.get()
+            || !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
+            || !self.pending.borrow().as_ref().is_some_and(|a| a.key == key)
+        {
             return;
+        }
+        self.claimed.set(true);
+        set_cover_opacity(picture, 0.);
+        {
+            let mut hidden = self.hidden.borrow_mut();
+            if !hidden.iter().any(|w| w.upgrade().as_ref() == Some(picture)) {
+                hidden.push(picture.downgrade());
+            }
         }
         let weak = std::rc::Rc::downgrade(self);
         let destination = picture.downgrade();
         let generation = self.generation.get();
         let ticks = Cell::new(0u8);
+        let prev_y = Cell::new(None::<f32>);
         self.layer.add_tick_callback(move |_, _| {
             let Some(m) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
@@ -293,19 +376,39 @@ impl Motion {
                 return glib::ControlFlow::Break;
             }
             ticks.set(ticks.get() + 1);
-            if ticks.get() >= frames {
-                if let Some(p) = destination
-                    .upgrade()
-                    .filter(|p| p.is_mapped() && p.widget_name() == format!("cover:{key}"))
+            let t = ticks.get();
+            if let Some(p) = destination
+                .upgrade()
+                .filter(|p| p.is_mapped() && p.widget_name() == format!("cover:{key}"))
+            {
+                if let Some(bounds) = p
+                    .compute_bounds(&m.layer)
+                    .filter(|b| b.width() > 0. && b.height() > 0.)
                 {
-                    if let Some(anchor) = m.pending.take() {
-                        m.animate(anchor, &p, 320);
+                    let stable = if wait_scroll {
+                        let prev = prev_y.replace(Some(bounds.y()));
+                        (t >= 2 && prev.is_some_and(|y| (y - bounds.y()).abs() < 1.0)) || t >= 6
+                    } else {
+                        true
+                    };
+                    if stable {
+                        let offscreen = bounds.y() + bounds.height() < 0.
+                            || bounds.y() > m.layer.height() as f32
+                            || bounds.x() + bounds.width() < 0.
+                            || bounds.x() > m.layer.width() as f32;
+                        if offscreen {
+                            m.cancel();
+                        } else if let Some(anchor) = m.pending.take() {
+                            m.animate(anchor, &p, 240);
+                        } else {
+                            m.cancel();
+                        }
+                        return glib::ControlFlow::Break;
                     }
-                    return glib::ControlFlow::Break;
                 }
             }
-            if ticks.get() >= 12 {
-                m.pending.take();
+            if t >= 10 {
+                m.cancel();
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
@@ -316,13 +419,14 @@ impl Motion {
 
     pub fn is_active(&self) -> bool {
         self.animation.borrow().is_some()
-            || self.hidden.borrow().is_some()
+            || !self.hidden.borrow().is_empty()
             || self.pending.borrow().is_some()
+            || self.layer.imp().frame.borrow().is_some()
     }
     /// A filtered or off-screen destination may never bind. Release its anchor
     /// even when no cell calls arrive(), without leaving an idle timer running.
     pub fn expire_pending(self: &std::rc::Rc<Self>) {
-        if self.pending.borrow().is_none() {
+        if self.pending.borrow().is_none() && self.layer.imp().frame.borrow().is_none() {
             return;
         }
         let weak = std::rc::Rc::downgrade(self);
@@ -332,12 +436,15 @@ impl Motion {
             let Some(m) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if generation != m.generation.get() || m.pending.borrow().is_none() {
+            if generation != m.generation.get() || m.animation.borrow().is_some() {
+                return glib::ControlFlow::Break;
+            }
+            if m.pending.borrow().is_none() && m.layer.imp().frame.borrow().is_none() {
                 return glib::ControlFlow::Break;
             }
             frames.set(frames.get() + 1);
-            if frames.get() >= 16 {
-                m.pending.take();
+            if frames.get() >= 10 {
+                m.cancel();
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue

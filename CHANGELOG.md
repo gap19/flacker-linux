@@ -2,6 +2,14 @@
 
 All notable changes to FLACker for Linux are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.1 — 2026-12-21
+
+Album cover transition and visual polish fix.
+
+- **Seamless album cover transition:** pinned the outgoing artwork on frame 0 via `Motion::stage`, hid the destination picture immediately while `Sleeve` skips empty shadow/border/gloss, replaced the delayed `EaseInOutCubic` flight with a responsive 240 ms `EaseOutCubic` glide, tracked live destination bounds and paintable upgrades mid-flight, drew matching shadow and hairline border on the flying cover, and routed returns cleanly between the playing feature strip and the album grid.
+- **Instant album stage and faster blur:** freshly opened album covers seed immediately from the cached thumbnail while the 720 px hero decodes in the background (eliminating the black Stage flash), Stage skips mid-flight backdrop rebuilds while the hero is hidden, and Stage blurs at 1/4 resolution for lighter rendering.
+- **Smooth UI polish:** zero-allocation exponential smoothing for Sleeve hover tilt, smoother repertoire reveal (starting at `0.18` opacity instead of flashing from `1.0` to `0.0`), search-from-album view reset fix, and always-high-contrast stereo meter colors inside the dark glass listening panel on Light theme.
+
 ## 1.1.0 — 2026-12-21
 
 Performance, lightness, design and workflow update.

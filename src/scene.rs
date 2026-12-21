@@ -25,6 +25,20 @@ fn artwork_bounds(widget: &gtk::Widget, width: f32, height: f32) -> graphene::Re
     rect(width, height)
 }
 
+fn inner_picture(widget: &gtk::Widget) -> Option<gtk::Picture> {
+    if let Some(p) = widget.downcast_ref::<gtk::Picture>() {
+        return Some(p.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(p) = inner_picture(&c) {
+            return Some(p);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 mod stage {
     use super::*;
     #[derive(Default)]
@@ -33,6 +47,7 @@ mod stage {
         pub image: RefCell<Option<gdk::Paintable>>,
         pub background: RefCell<Option<gsk::RenderNode>>,
         pub dimensions: Cell<(i32, i32)>,
+        pub has_image: Cell<bool>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for Stage {
@@ -89,14 +104,24 @@ mod stage {
             if self.background.borrow().is_none() {
                 let bg = gtk::Snapshot::new();
                 bg.append_color(&color(0.055, 0.068, 0.07, 1.), &bounds);
+                let has_image = self.image.borrow().is_some();
+                self.has_image.set(has_image);
                 if let Some(image) = self.image.borrow().as_ref() {
                     let ratio = (image.intrinsic_aspect_ratio() as f32).max(0.1);
                     let iw = (w * 1.12).max(h * ratio * 1.12);
                     let ih = iw / ratio;
+                    // Blur at 1/4 resolution so the stage backdrop costs a fraction of full-res.
+                    const DOWN: f32 = 4.0;
                     bg.save();
-                    bg.push_blur(28.);
-                    bg.translate(&graphene::Point::new((w - iw) * 0.5, (h - ih) * 0.45));
-                    image.snapshot(&bg, iw as f64, ih as f64);
+                    bg.push_clip(&bounds);
+                    bg.scale(DOWN, DOWN);
+                    bg.push_blur((28. / DOWN) as f64);
+                    bg.translate(&graphene::Point::new(
+                        (w - iw) * 0.5 / DOWN,
+                        (h - ih) * 0.45 / DOWN,
+                    ));
+                    image.snapshot(&bg, (iw / DOWN) as f64, (ih / DOWN) as f64);
+                    bg.pop();
                     bg.pop();
                     bg.restore();
                     bg.append_linear_gradient(
@@ -146,9 +171,13 @@ impl Stage {
         let weak = w.downgrade();
         picture.connect_paintable_notify(move |p| {
             if let Some(w) = weak.upgrade() {
-                w.imp().image.replace(p.paintable());
-                w.imp().background.take();
-                w.queue_draw();
+                let paintable = p.paintable();
+                let empty = paintable.is_none();
+                w.imp().image.replace(paintable);
+                if p.opacity() > 0.001 || !w.imp().has_image.get() || empty {
+                    w.imp().background.take();
+                    w.queue_draw();
+                }
             }
         });
         w
@@ -161,7 +190,9 @@ mod sleeve {
     pub struct Sleeve {
         pub child: RefCell<Option<gtk::Widget>>,
         pub pose: Cell<(f32, f32, f32)>,
-        pub animation: RefCell<Option<adw::TimedAnimation>>,
+        pub target: Cell<(f32, f32, f32)>,
+        pub ticking: Cell<bool>,
+        pub generation: Cell<u64>,
         pub rest: Cell<f32>,
     }
     #[glib::object_subclass]
@@ -172,9 +203,8 @@ mod sleeve {
     }
     impl ObjectImpl for Sleeve {
         fn dispose(&self) {
-            if let Some(a) = self.animation.take() {
-                a.pause();
-            }
+            self.generation.set(self.generation.get().wrapping_add(1));
+            self.ticking.set(false);
             if let Some(c) = self.child.take() {
                 c.unparent();
             }
@@ -199,6 +229,10 @@ mod sleeve {
             if w <= 0. || h <= 0. {
                 return;
             }
+            let pic = self.child.borrow().as_ref().and_then(inner_picture);
+            let show_frame = pic
+                .as_ref()
+                .is_none_or(|p| p.opacity() > 0.001 && p.paintable().is_some());
             let (x, y, lift) = self.pose.get();
             s.save();
             s.translate(&graphene::Point::new(w / 2., h / 2. - lift * 12.));
@@ -223,38 +257,44 @@ mod sleeve {
                 .borrow()
                 .as_ref()
                 .map_or(rect(w, h), |c| artwork_bounds(c, w, h));
-            s.append_outset_shadow(
-                &gsk::RoundedRect::from_rect(bounds, 2.),
-                &color(0., 0., 0., 0.23 + lift * 0.17),
-                0.,
-                7. + lift * 9.,
-                0.,
-                18. + lift * 10.,
-            );
+            if show_frame {
+                s.append_outset_shadow(
+                    &gsk::RoundedRect::from_rect(bounds, 2.),
+                    &color(0., 0., 0., 0.23 + lift * 0.17),
+                    0.,
+                    7. + lift * 9.,
+                    0.,
+                    18. + lift * 10.,
+                );
+            }
+            // Always snapshot the child so GTK keeps it in the invalidation chain
+            // when the picture opacity transitions back from 0 to 1.
             if let Some(c) = self.child.borrow().as_ref() {
                 obj.snapshot_child(c, s);
             }
-            // Subtle hairline edge so pure-white and pure-black sleeves stay framed on either theme.
-            s.append_border(
-                &gsk::RoundedRect::from_rect(bounds, 2.),
-                &[1., 1., 1., 1.],
-                &[color(0.5, 0.56, 0.58, 0.22); 4],
-            );
-            if lift > 0.001 {
-                s.push_clip(&bounds);
-                let center = (0.5 + x * 0.18) * w;
-                s.append_linear_gradient(
-                    &bounds,
-                    &graphene::Point::new(center - w * 0.6, 0.),
-                    &graphene::Point::new(center + w * 0.6, h),
-                    &[
-                        gsk::ColorStop::new(0., color(1., 1., 1., 0.)),
-                        gsk::ColorStop::new(0.48, color(1., 1., 1., lift * 0.18)),
-                        gsk::ColorStop::new(0.58, color(1., 1., 1., lift * 0.02)),
-                        gsk::ColorStop::new(1., color(1., 1., 1., 0.)),
-                    ],
+            if show_frame {
+                // Subtle hairline edge so pure-white and pure-black sleeves stay framed on either theme.
+                s.append_border(
+                    &gsk::RoundedRect::from_rect(bounds, 2.),
+                    &[1., 1., 1., 1.],
+                    &[color(0.5, 0.56, 0.58, 0.22); 4],
                 );
-                s.pop();
+                if lift > 0.001 {
+                    s.push_clip(&bounds);
+                    let center = (0.5 + x * 0.18) * w;
+                    s.append_linear_gradient(
+                        &bounds,
+                        &graphene::Point::new(center - w * 0.6, 0.),
+                        &graphene::Point::new(center + w * 0.6, h),
+                        &[
+                            gsk::ColorStop::new(0., color(1., 1., 1., 0.)),
+                            gsk::ColorStop::new(0.48, color(1., 1., 1., lift * 0.18)),
+                            gsk::ColorStop::new(0.58, color(1., 1., 1., lift * 0.02)),
+                            gsk::ColorStop::new(1., color(1., 1., 1., 0.)),
+                        ],
+                    );
+                    s.pop();
+                }
             }
             s.restore();
         }
@@ -296,10 +336,12 @@ impl Sleeve {
         self.imp().child.borrow().as_ref().unwrap().clone()
     }
     pub fn reset(&self) {
-        if let Some(a) = self.imp().animation.take() {
-            a.pause();
-        }
+        self.imp()
+            .generation
+            .set(self.imp().generation.get().wrapping_add(1));
+        self.imp().ticking.set(false);
         self.imp().pose.set((0., 0., 0.));
+        self.imp().target.set((0., 0., 0.));
         self.queue_draw();
     }
     pub fn pose(&self, x: f32, y: f32, lift: f32) {
@@ -309,41 +351,63 @@ impl Sleeve {
             self.reset();
             return;
         }
-        if let Some(a) = self.imp().animation.take() {
-            a.pause();
+        let (cx, cy, cl) = self.imp().pose.get();
+        if !self.imp().ticking.get()
+            && (x - cx).abs() < 0.0015
+            && (y - cy).abs() < 0.0015
+            && (lift - cl).abs() < 0.0015
+        {
+            self.imp().pose.set((x, y, lift));
+            self.imp().target.set((x, y, lift));
+            return;
         }
-        let from = self.imp().pose.get();
-        let weak = self.downgrade();
-        let target = adw::CallbackAnimationTarget::new(move |v| {
-            if let Some(w) = weak.upgrade() {
-                let t = v as f32;
-                w.imp().pose.set((
-                    from.0 + (x - from.0) * t,
-                    from.1 + (y - from.1) * t,
-                    from.2 + (lift - from.2) * t,
-                ));
+        self.imp().target.set((x, y, lift));
+        if self.imp().ticking.replace(true) {
+            return;
+        }
+        let generation = self.imp().generation.get();
+        let last = Cell::new(std::time::Instant::now());
+        self.add_tick_callback(move |w, _| {
+            if w.imp().generation.get() != generation || !w.is_mapped() {
+                w.imp().ticking.set(false);
+                return glib::ControlFlow::Break;
+            }
+            let now = std::time::Instant::now();
+            let dt = now
+                .duration_since(last.replace(now))
+                .as_secs_f32()
+                .clamp(0.001, 0.1);
+            let (tx, ty, tl) = w.imp().target.get();
+            let (cx, cy, cl) = w.imp().pose.get();
+            let rate = if tl == 0. { 10. } else { 18. };
+            let k = 1. - (-dt * rate).exp();
+            let nx = cx + (tx - cx) * k;
+            let ny = cy + (ty - cy) * k;
+            let nl = cl + (tl - cl) * k;
+            if (tx - nx).abs() < 0.0015 && (ty - ny).abs() < 0.0015 && (tl - nl).abs() < 0.0015 {
+                w.imp().pose.set((tx, ty, tl));
+                w.imp().ticking.set(false);
                 w.queue_draw();
+                return glib::ControlFlow::Break;
             }
+            w.imp().pose.set((nx, ny, nl));
+            w.queue_draw();
+            glib::ControlFlow::Continue
         });
-        let a = adw::TimedAnimation::new(self, 0., 1., if lift == 0. { 380 } else { 180 }, target);
-        a.set_easing(adw::Easing::EaseOutCubic);
-        let weak = self.downgrade();
-        a.connect_done(move |_| {
-            if let Some(w) = weak.upgrade() {
-                w.imp().animation.take();
-            }
-        });
-        self.imp().animation.replace(Some(a.clone()));
-        a.play();
     }
 }
 
 /// One reveal per navigation, with no idle animation and no retained source page.
 pub fn reveal(widget: &impl IsA<gtk::Widget>) {
+    if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+        return;
+    }
+    widget.set_opacity(0.18);
     let weak = widget.as_ref().downgrade();
     widget.add_tick_callback(move |_, _| {
         if let Some(w) = weak.upgrade() {
             if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+                w.set_opacity(1.);
                 return glib::ControlFlow::Break;
             }
             let weak = w.downgrade();
@@ -352,7 +416,7 @@ pub fn reveal(widget: &impl IsA<gtk::Widget>) {
                     w.set_opacity(v);
                 }
             });
-            let a = adw::TimedAnimation::new(&w, 0., 1., 260, target);
+            let a = adw::TimedAnimation::new(&w, 0.18, 1., 220, target);
             a.set_easing(adw::Easing::EaseOutCubic);
             a.play();
             // Adwaita retains a playing animation until completion.

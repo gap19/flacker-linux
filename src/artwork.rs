@@ -208,6 +208,24 @@ impl ArtCache {
             .retain(|(w, _)| w.upgrade().is_some_and(|p| p != *picture));
         picture.set_paintable(gdk::Paintable::NONE);
     }
+    fn fallback_texture(&self, track: &Track, embedded: bool) -> Option<gdk::Texture> {
+        let thumb_key = Self::key(track, embedded, self.pixels(THUMB));
+        if self.index.contains_key(&thumb_key) {
+            if let Some(tex) = self
+                .textures
+                .iter()
+                .find(|t| t.key == thumb_key)
+                .and_then(|t| t.texture.clone())
+            {
+                return Some(tex);
+            }
+        }
+        let prefix = format!("{}:{}:", track.path.display(), track.modified);
+        self.textures
+            .iter()
+            .find(|t| t.key.starts_with(&prefix) && t.texture.is_some())
+            .and_then(|t| t.texture.clone())
+    }
     fn request_job(&mut self, picture: &gtk::Picture, job: Job) {
         // Keep the shown image until the new one is ready: no blank flash, and the
         // cover crossfade has an outgoing image to fade from.
@@ -219,6 +237,15 @@ impl ArtCache {
                 picture.set_paintable(item.texture.as_ref());
                 self.textures.push_front(item);
                 return;
+            }
+        }
+        // Seed freshly created pictures (such as the 720px album hero) with an already-cached
+        // thumbnail of the same track so the cover and blurred stage appear on frame 0.
+        if picture.paintable().is_none() {
+            if let Source::Track(ref track, embedded) = job.source {
+                if let Some(tex) = self.fallback_texture(track, embedded) {
+                    picture.set_paintable(Some(&tex));
+                }
             }
         }
         self.waiting.push((picture.downgrade(), job.key.clone()));

@@ -35,6 +35,7 @@ fn parts(item: &gtk::ListItem) -> (gtk::Box, gtk::Picture, gtk::Label, gtk::Labe
     let details = artist.next_sibling().and_downcast::<gtk::Label>().unwrap();
     (row, picture, title, artist, details)
 }
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     albums: Vec<Rc<Album>>,
     cache: Rc<RefCell<ArtCache>>,
@@ -43,6 +44,7 @@ pub fn build(
     cover_size: u32,
     short: bool,
     motion: Rc<crate::motion::Motion>,
+    wait_scroll: bool,
 ) -> gtk::GridView {
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
     for a in albums {
@@ -117,7 +119,7 @@ pub fn build(
             cache
                 .borrow_mut()
                 .request(&picture, t, embedded, crate::artwork::THUMB);
-            motion.arrive(tile.key.clone(), &picture, 10);
+            motion.arrive(tile.key.clone(), &picture, wait_scroll);
         }
     });
     factory.connect_unbind(move |_, item| {
@@ -142,6 +144,7 @@ pub fn build(
     grid.connect_activate(move |grid, pos| {
         if let Some(object) = model.item(pos).and_downcast::<glib::BoxedAnyObject>() {
             let tile = object.borrow::<Tile>();
+            activated_motion.from_feature.set(false);
             if let Some(p) = crate::motion::find_cover(grid.upcast_ref(), &tile.key) {
                 activated_motion
                     .requested
