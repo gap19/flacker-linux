@@ -1042,7 +1042,11 @@ impl Ui {
         self.status.set_tooltip_text(Some(&self.status.text()));
     }
     fn poll_workers_and_player(self: &Rc<Self>) {
-        self.art.borrow_mut().poll();
+        // Defer texture uploads while the cover transition is in flight so decode/VRAM
+        // copies never stall a 144–300 Hz animation frame; Motion::cancel() rearms wake.
+        if !self.motion.is_active() {
+            self.art.borrow_mut().poll();
+        }
         let lyrics = self.lyrics_loader.borrow_mut().poll();
         if let Some(lyrics) = lyrics {
             self.lyrics.replace(lyrics);

@@ -5,7 +5,7 @@ use crate::{flac, model::Track, storage};
 use gtk::{gdk, gdk_pixbuf, gio, glib, prelude::*};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, mpsc},
 };
@@ -38,6 +38,9 @@ struct Pixels {
     height: i32,
     stride: i32,
     alpha: bool,
+    blur_bytes: glib::Bytes,
+    blur_width: i32,
+    blur_height: i32,
     path: Option<PathBuf>,
     hash: [u8; 32],
 }
@@ -46,12 +49,20 @@ struct Cached {
     texture: Option<gdk::Texture>,
     hash: Option<[u8; 32]>,
     path: Option<PathBuf>,
+    track_prefix: Option<String>,
     generation: u64,
+    order: u64,
 }
+const VIS_SEQ_START: u64 = 1u64 << 48;
 pub struct ArtCache {
-    textures: VecDeque<Cached>,
-    /// Key -> generation index for O(1) lookup without scanning the LRU deque.
-    index: HashMap<String, u64>,
+    textures: HashMap<String, Cached>,
+    /// LRU order -> cache key. Warm entries start at 0, visible entries at VIS_SEQ_START
+    /// so background-warmed covers always evict before visible ones.
+    lru: BTreeMap<u64, String>,
+    warm_seq: u64,
+    vis_seq: u64,
+    /// "{path}:{modified}" -> latest cached key with a texture for O(1) hero seeding.
+    by_track: HashMap<String, String>,
     /// Content hash -> (shared texture, reference count, byte size).
     shared: HashMap<[u8; 32], (gdk::Texture, usize, usize)>,
     bytes: usize,
@@ -61,7 +72,7 @@ pub struct ArtCache {
     generation: u64,
     inflight: HashSet<String>,
     worker_queue: Arc<(Mutex<JobQueue>, Condvar)>,
-    results: mpsc::Receiver<(String, bool, Option<Pixels>)>,
+    results: mpsc::Receiver<(String, bool, Option<String>, Option<Pixels>)>,
     export: Option<String>,
     pub revision: u64,
     /// Device pixels per logical pixel; covers are decoded at the size actually drawn.
@@ -97,8 +108,12 @@ impl Default for ArtCache {
                             q.visible.pop_front().or_else(|| q.warming.pop_front())
                         };
                         let Some(job) = job else { continue };
+                        let prefix = match &job.source {
+                            Source::Track(t, _) => Some(track_prefix(t)),
+                            Source::File(_) => None,
+                        };
                         let result = decode_thumb(&job);
-                        if tx.send((job.key, job.warm, result)).is_err() {
+                        if tx.send((job.key, job.warm, prefix, result)).is_err() {
                             break;
                         }
                         crate::wake::rearm();
@@ -107,8 +122,11 @@ impl Default for ArtCache {
                 .ok();
         }
         Self {
-            textures: VecDeque::new(),
-            index: HashMap::new(),
+            textures: HashMap::new(),
+            lru: BTreeMap::new(),
+            warm_seq: 0,
+            vis_seq: VIS_SEQ_START,
+            by_track: HashMap::new(),
             shared: HashMap::new(),
             bytes: 0,
             waiting: Vec::new(),
@@ -126,6 +144,9 @@ impl Default for ArtCache {
 }
 impl Drop for ArtCache {
     fn drop(&mut self) {
+        for (_, (tex, _, _)) in self.shared.drain() {
+            crate::scene::unregister_backdrop(&tex);
+        }
         let (mutex, cvar) = &*self.worker_queue;
         if let Ok(mut q) = mutex.lock() {
             q.closed = true;
@@ -134,6 +155,9 @@ impl Drop for ArtCache {
             cvar.notify_all();
         }
     }
+}
+fn track_prefix(track: &Track) -> String {
+    format!("{}:{}", track.path.display(), track.modified)
 }
 impl ArtCache {
     fn key(track: &Track, embedded: bool, size: i32) -> String {
@@ -210,20 +234,17 @@ impl ArtCache {
     }
     fn fallback_texture(&self, track: &Track, embedded: bool) -> Option<gdk::Texture> {
         let thumb_key = Self::key(track, embedded, self.pixels(THUMB));
-        if self.index.contains_key(&thumb_key) {
-            if let Some(tex) = self
-                .textures
-                .iter()
-                .find(|t| t.key == thumb_key)
-                .and_then(|t| t.texture.clone())
-            {
-                return Some(tex);
-            }
+        if let Some(tex) = self
+            .textures
+            .get(&thumb_key)
+            .and_then(|t| t.texture.clone())
+        {
+            return Some(tex);
         }
-        let prefix = format!("{}:{}:", track.path.display(), track.modified);
-        self.textures
-            .iter()
-            .find(|t| t.key.starts_with(&prefix) && t.texture.is_some())
+        let prefix = track_prefix(track);
+        self.by_track
+            .get(&prefix)
+            .and_then(|k| self.textures.get(k))
             .and_then(|t| t.texture.clone())
     }
     fn request_job(&mut self, picture: &gtk::Picture, job: Job) {
@@ -231,13 +252,15 @@ impl ArtCache {
         // cover crossfade has an outgoing image to fade from.
         self.waiting
             .retain(|(w, _)| w.upgrade().is_some_and(|p| p != *picture));
-        if self.index.contains_key(&job.key) {
-            if let Some(i) = self.textures.iter().position(|t| t.key == job.key) {
-                let item = self.textures.remove(i).unwrap();
-                picture.set_paintable(item.texture.as_ref());
-                self.textures.push_front(item);
-                return;
-            }
+        if let Some(item) = self.textures.get_mut(&job.key) {
+            let old_order = item.order;
+            self.vis_seq = self.vis_seq.wrapping_add(1).max(VIS_SEQ_START);
+            item.order = self.vis_seq;
+            picture.set_paintable(item.texture.as_ref());
+            let new_order = item.order;
+            self.lru.remove(&old_order);
+            self.lru.insert(new_order, job.key);
+            return;
         }
         // Seed freshly created pictures (such as the 720px album hero) with an already-cached
         // thumbnail of the same track so the cover and blurred stage appear on frame 0.
@@ -270,7 +293,7 @@ impl ArtCache {
             self.revision = self.revision.wrapping_add(1);
         }
         self.export = Some(key.clone());
-        if !self.index.contains_key(&key) {
+        if !self.textures.contains_key(&key) {
             self.enqueue(Job {
                 key,
                 source: Source::Track(Box::new(track.clone()), embedded),
@@ -283,51 +306,66 @@ impl ArtCache {
     pub fn exported(&self) -> Option<PathBuf> {
         self.export
             .as_ref()
-            .filter(|k| self.index.contains_key(*k))
-            .and_then(|k| self.textures.iter().find(|c| &c.key == k))
+            .and_then(|k| self.textures.get(k))
             .and_then(|c| c.path.clone())
     }
     fn release_hash(&mut self, hash: Option<[u8; 32]>) {
         if let Some(h) = hash {
-            let mut drop_entry = false;
-            if let Some((_, count, size_bytes)) = self.shared.get_mut(&h) {
+            let mut drop_tex = None;
+            if let Some((tex, count, size_bytes)) = self.shared.get_mut(&h) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.bytes = self.bytes.saturating_sub(*size_bytes);
-                    drop_entry = true;
+                    drop_tex = Some(tex.clone());
                 }
             }
-            if drop_entry {
+            if let Some(tex) = drop_tex {
+                crate::scene::unregister_backdrop(&tex);
                 self.shared.remove(&h);
             }
         }
     }
     pub fn poll(&mut self) {
-        while let Ok((key, warm, pixels)) = self.results.try_recv() {
+        while let Ok((key, warm, prefix, pixels)) = self.results.try_recv() {
             self.inflight.remove(&key);
             let mut cached = Cached {
                 key,
                 texture: None,
                 hash: None,
                 path: None,
+                track_prefix: prefix,
                 generation: self.generation,
+                order: 0,
             };
             if let Some(p) = pixels {
                 let texture = if let Some((existing, count, _)) = self.shared.get_mut(&p.hash) {
                     *count += 1;
                     existing.clone()
                 } else {
-                    let pix = gdk_pixbuf::Pixbuf::from_bytes(
-                        &p.bytes,
-                        gdk_pixbuf::Colorspace::Rgb,
-                        p.alpha,
-                        8,
+                    let format = if p.alpha {
+                        gdk::MemoryFormat::R8g8b8a8
+                    } else {
+                        gdk::MemoryFormat::R8g8b8
+                    };
+                    let tex = gdk::MemoryTexture::new(
                         p.width,
                         p.height,
-                        p.stride,
-                    );
-                    let tex = gdk::Texture::for_pixbuf(&pix);
-                    let size_bytes = p.width as usize * p.height as usize * 4;
+                        format,
+                        &p.bytes,
+                        p.stride as usize,
+                    )
+                    .upcast::<gdk::Texture>();
+                    let blur_tex = gdk::MemoryTexture::new(
+                        p.blur_width,
+                        p.blur_height,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &p.blur_bytes,
+                        p.blur_width as usize * 4,
+                    )
+                    .upcast::<gdk::Texture>();
+                    crate::scene::register_backdrop(&tex, blur_tex);
+                    let size_bytes = (p.width as usize * p.height as usize * 4)
+                        + (p.blur_width as usize * p.blur_height as usize * 4);
                     self.shared.insert(p.hash, (tex.clone(), 1, size_bytes));
                     self.bytes += size_bytes;
                     tex
@@ -348,31 +386,55 @@ impl ArtCache {
             if self.export.as_ref() == Some(&cached.key) {
                 self.revision = self.revision.wrapping_add(1);
             }
-            self.index.insert(cached.key.clone(), cached.generation);
+            if cached.texture.is_some() {
+                if let Some(ref pfx) = cached.track_prefix {
+                    self.by_track.insert(pfx.clone(), cached.key.clone());
+                }
+            }
             // A revalidated entry keeps its place in the LRU; a new warm entry
             // is the first candidate for eviction, a visible one the last.
-            if let Some(i) = self.textures.iter().position(|t| t.key == cached.key) {
-                let old = std::mem::replace(&mut self.textures[i], cached);
+            if let Some(old) = self.textures.remove(&cached.key) {
+                cached.order = old.order;
                 self.release_hash(old.hash);
             } else if warm {
-                self.textures.push_back(cached);
+                self.warm_seq = self.warm_seq.wrapping_add(1);
+                if self.warm_seq >= VIS_SEQ_START {
+                    self.warm_seq = 1;
+                }
+                cached.order = self.warm_seq;
+                self.lru.insert(cached.order, cached.key.clone());
             } else {
-                self.textures.push_front(cached);
+                self.vis_seq = self.vis_seq.wrapping_add(1).max(VIS_SEQ_START);
+                cached.order = self.vis_seq;
+                self.lru.insert(cached.order, cached.key.clone());
             }
+            self.textures.insert(cached.key.clone(), cached);
             let mut checked = 0;
-            while (self.textures.len() > 4096 || self.bytes > BUDGET)
-                && checked < self.textures.len()
-            {
-                let Some(old) = self.textures.pop_back() else {
+            while (self.textures.len() > 4096 || self.bytes > BUDGET) && checked < self.lru.len() {
+                let Some((order, old_key)) = self.lru.pop_first() else {
                     break;
                 };
-                if self.export.as_ref() == Some(&old.key) && self.textures.len() > 1 {
-                    self.textures.push_front(old);
+                if self.export.as_ref() == Some(&old_key) && self.textures.len() > 1 {
+                    self.vis_seq = self.vis_seq.wrapping_add(1).max(VIS_SEQ_START);
+                    if let Some(item) = self.textures.get_mut(&old_key) {
+                        item.order = self.vis_seq;
+                    }
+                    self.lru.insert(self.vis_seq, old_key);
                     checked += 1;
                     continue;
                 }
-                self.index.remove(&old.key);
-                self.release_hash(old.hash);
+                if let Some(old) = self.textures.remove(&old_key) {
+                    if old.order != order {
+                        self.textures.insert(old_key, old);
+                        continue;
+                    }
+                    if let Some(ref pfx) = old.track_prefix {
+                        if self.by_track.get(pfx).map(String::as_str) == Some(&old.key) {
+                            self.by_track.remove(pfx);
+                        }
+                    }
+                    self.release_hash(old.hash);
+                }
             }
         }
         self.dispatch_workers();
@@ -404,7 +466,7 @@ impl ArtCache {
             let Some(job) = self.warming.pop_front() else {
                 break;
             };
-            if self.index.get(&job.key) == Some(&self.generation)
+            if self.textures.get(&job.key).map(|c| c.generation) == Some(self.generation)
                 || self.inflight.contains(&job.key)
             {
                 continue;
@@ -417,6 +479,89 @@ impl ArtCache {
             cvar.notify_all();
         }
     }
+}
+/// Downscale to at most 128px and apply 3 separable 7-tap box blur passes off the main thread.
+/// Stage draws the resulting tiny texture directly instead of running a GPU Gaussian blur pass per frame.
+fn blur_backdrop(pix: &gdk_pixbuf::Pixbuf) -> (glib::Bytes, i32, i32) {
+    let (w, h) = (pix.width(), pix.height());
+    if w <= 0 || h <= 0 {
+        return (glib::Bytes::from_owned(vec![0, 0, 0, 255]), 1, 1);
+    }
+    let scale = (128.0 / w.max(h) as f64).min(1.0);
+    let bw = ((w as f64 * scale).round() as i32).max(1);
+    let bh = ((h as f64 * scale).round() as i32).max(1);
+    let small = pix
+        .scale_simple(bw, bh, gdk_pixbuf::InterpType::Bilinear)
+        .unwrap_or_else(|| pix.clone());
+    let bw = small.width();
+    let bh = small.height();
+    let raw = small.read_pixel_bytes();
+    let raw = raw.as_ref();
+    let stride = small.rowstride() as usize;
+    let has_alpha = small.has_alpha();
+    let ch = small.n_channels() as usize;
+    let len = bw as usize * bh as usize * 4;
+    let mut src = vec![0u8; len];
+    for y in 0..bh as usize {
+        for x in 0..bw as usize {
+            let s = y * stride + x * ch;
+            let d = (y * bw as usize + x) * 4;
+            src[d] = raw.get(s).copied().unwrap_or(0);
+            src[d + 1] = raw.get(s + 1).copied().unwrap_or(0);
+            src[d + 2] = raw.get(s + 2).copied().unwrap_or(0);
+            src[d + 3] = if has_alpha {
+                raw.get(s + 3).copied().unwrap_or(255)
+            } else {
+                255
+            };
+        }
+    }
+    let mut tmp = vec![0u8; len];
+    let wi = bw as isize;
+    let hi = bh as isize;
+    const R: isize = 3;
+    for _ in 0..3 {
+        // Horizontal 7-tap clamp-to-edge pass: src -> tmp.
+        for y in 0..hi {
+            let row = (y * wi) as usize;
+            for x in 0..wi {
+                let mut sum = [0u32; 4];
+                for k in -R..=R {
+                    let sx = (x + k).clamp(0, wi - 1) as usize;
+                    let idx = (row + sx) * 4;
+                    sum[0] += src[idx] as u32;
+                    sum[1] += src[idx + 1] as u32;
+                    sum[2] += src[idx + 2] as u32;
+                    sum[3] += src[idx + 3] as u32;
+                }
+                let out = (row + x as usize) * 4;
+                tmp[out] = (sum[0] / 7) as u8;
+                tmp[out + 1] = (sum[1] / 7) as u8;
+                tmp[out + 2] = (sum[2] / 7) as u8;
+                tmp[out + 3] = (sum[3] / 7) as u8;
+            }
+        }
+        // Vertical 7-tap clamp-to-edge pass: tmp -> src.
+        for y in 0..hi {
+            for x in 0..wi {
+                let mut sum = [0u32; 4];
+                for k in -R..=R {
+                    let sy = (y + k).clamp(0, hi - 1) as usize;
+                    let idx = (sy * wi as usize + x as usize) * 4;
+                    sum[0] += tmp[idx] as u32;
+                    sum[1] += tmp[idx + 1] as u32;
+                    sum[2] += tmp[idx + 2] as u32;
+                    sum[3] += tmp[idx + 3] as u32;
+                }
+                let out = (y as usize * wi as usize + x as usize) * 4;
+                src[out] = (sum[0] / 7) as u8;
+                src[out + 1] = (sum[1] / 7) as u8;
+                src[out + 2] = (sum[2] / 7) as u8;
+                src[out + 3] = (sum[3] / 7) as u8;
+            }
+        }
+    }
+    (glib::Bytes::from_owned(src), bw, bh)
 }
 fn decode_thumb(job: &Job) -> Option<Pixels> {
     let (pix, path) = match &job.source {
@@ -438,6 +583,7 @@ fn decode_thumb(job: &Job) -> Option<Pixels> {
     let height = pix.height();
     let stride = pix.rowstride();
     let alpha = pix.has_alpha();
+    let (blur_bytes, blur_width, blur_height) = blur_backdrop(&pix);
     let mut hasher = Sha256::new();
     hasher.update(width.to_le_bytes());
     hasher.update(height.to_le_bytes());
@@ -451,6 +597,9 @@ fn decode_thumb(job: &Job) -> Option<Pixels> {
         height,
         stride,
         alpha,
+        blur_bytes,
+        blur_width,
+        blur_height,
         path: Some(path),
         hash,
     })
@@ -636,4 +785,52 @@ pub fn embedded_original(track: &Track) -> Option<PathBuf> {
         storage::cache_write(&path, &data).ok()?;
     }
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_backdrop_produces_smooth_rgba_for_rgb_and_rgba() {
+        for has_alpha in [false, true] {
+            let channels = if has_alpha { 4 } else { 3 };
+            let (w, h) = (32, 24);
+            let stride = w * channels;
+            let mut data = vec![0u8; (h * stride) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * stride + x * channels) as usize;
+                    if x < w / 2 {
+                        data[i] = 220;
+                        data[i + 1] = 40;
+                        data[i + 2] = 60;
+                    } else {
+                        data[i] = 30;
+                        data[i + 1] = 160;
+                        data[i + 2] = 200;
+                    }
+                    if has_alpha {
+                        data[i + 3] = 255;
+                    }
+                }
+            }
+            let pix = gdk_pixbuf::Pixbuf::from_bytes(
+                &glib::Bytes::from_owned(data),
+                gdk_pixbuf::Colorspace::Rgb,
+                has_alpha,
+                8,
+                w,
+                h,
+                stride,
+            );
+            let (bytes, bw, bh) = blur_backdrop(&pix);
+            assert_eq!((bw, bh), (w, h));
+            assert_eq!(bytes.len(), (bw * bh * 4) as usize);
+            let raw = bytes.as_ref();
+            let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+            assert!(raw[mid] > 40 && raw[mid] < 210);
+            assert_eq!(raw[mid + 3], 255);
+        }
+    }
 }

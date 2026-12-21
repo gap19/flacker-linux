@@ -18,7 +18,7 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .flacker headerbar { background:transparent; box-shadow:none; border:none; }
 .app-header { padding:3px 20px; }
 .brand { font-family:'League Gothic',sans-serif; font-size:2.3em; font-weight:400; letter-spacing:0; }
-.flacker button { transition:background-color 120ms ease-out,color 120ms ease-out; }
+.flacker button { transition:background-color 90ms ease-out,color 90ms ease-out; }
 .flacker button:focus-visible,.flacker entry:focus-within,.flacker scale:focus-visible { outline-color:var(--accent-color); }
 .flacker button.suggested-action { font-weight:650; padding:12px 22px; border-radius:24px; box-shadow:none; }
 .flacker searchentry { border-radius:24px; min-height:36px; padding:1px 12px; background:var(--card-bg-color); box-shadow:none; }
@@ -50,7 +50,7 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .scene-content .action-flow button:hover { background:rgba(255,255,255,0.15); }
 .scene-content .action-flow button.suggested-action { background:#edf3f4; color:#112127; }
 .album-grid { padding:6px 16px 12px; background:transparent; }
-.album-grid > child { padding:4px 6px; border-radius:14px; transition:background-color 140ms ease-out; }
+.album-grid > child { padding:4px 6px; border-radius:14px; transition:background-color 100ms ease-out; }
 .album-grid > child:hover { background:var(--as-hover); }
 .album-grid > child:focus-visible { outline:2px solid var(--accent-color); outline-offset:-2px; }
 .album-tile { padding:4px 6px 8px; background:transparent; }
@@ -92,7 +92,7 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .fact-value { font-variant-numeric:lining-nums tabular-nums; }
 .time-toggle { padding:0; min-height:0; min-width:0; border-radius:8px; }
 .deck { background:var(--as-dock); border-radius:19px; padding:4px 14px 2px; box-shadow:0 12px 28px rgba(0,0,0,0.26); border:1px solid alpha(var(--as-line),0.35); }
-.now-link { padding:0; border-radius:12px; transition:background-color 120ms ease-out; }
+.now-link { padding:0; border-radius:12px; transition:background-color 90ms ease-out; }
 .now-link:hover { background:var(--as-hover); }
 .display { background:transparent; }
 .display-title { font-size:1.08em; font-weight:600; }

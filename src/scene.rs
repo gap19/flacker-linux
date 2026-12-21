@@ -2,6 +2,54 @@
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, subclass::prelude::*};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+thread_local! {
+    static BACKDROPS: RefCell<HashMap<usize, gdk::Texture>> = RefCell::new(HashMap::new());
+}
+
+/// Associate a pre-blurred tiny backdrop texture with its source cover texture.
+pub fn register_backdrop(texture: &gdk::Texture, blurred: gdk::Texture) {
+    let key = texture.as_ptr() as usize;
+    BACKDROPS.with(|b| {
+        b.borrow_mut().insert(key, blurred);
+    });
+}
+
+/// Release the pre-blurred backdrop associated with an evicted cover texture.
+pub fn unregister_backdrop(texture: &gdk::Texture) {
+    let key = texture.as_ptr() as usize;
+    BACKDROPS.with(|b| {
+        b.borrow_mut().remove(&key);
+    });
+}
+
+fn lookup_backdrop(paintable: &gdk::Paintable) -> Option<gdk::Texture> {
+    let key = paintable.as_ptr() as usize;
+    BACKDROPS.with(|b| b.borrow().get(&key).cloned())
+}
+
+/// Monitor refresh interval in microseconds, defaulting to 144 Hz until timings populate.
+pub fn clock_refresh_us(clock: &gdk::FrameClock) -> i64 {
+    clock
+        .current_timings()
+        .map(|t| t.refresh_interval())
+        .filter(|&r| r > 0)
+        .unwrap_or(6_944)
+}
+
+/// Walk up to four ancestors to locate the enclosing `Sleeve`, if any.
+pub fn parent_sleeve(widget: &gtk::Widget) -> Option<Sleeve> {
+    let mut parent = widget.parent();
+    for _ in 0..4 {
+        let p = parent?;
+        if let Some(s) = p.downcast_ref::<Sleeve>() {
+            return Some(s.clone());
+        }
+        parent = p.parent();
+    }
+    None
+}
 
 fn rect(w: f32, h: f32) -> graphene::Rect {
     graphene::Rect::new(0., 0., w, h)
@@ -110,20 +158,27 @@ mod stage {
                     let ratio = (image.intrinsic_aspect_ratio() as f32).max(0.1);
                     let iw = (w * 1.12).max(h * ratio * 1.12);
                     let ih = iw / ratio;
-                    // Blur at 1/4 resolution so the stage backdrop costs a fraction of full-res.
-                    const DOWN: f32 = 4.0;
-                    bg.save();
-                    bg.push_clip(&bounds);
-                    bg.scale(DOWN, DOWN);
-                    bg.push_blur((28. / DOWN) as f64);
-                    bg.translate(&graphene::Point::new(
-                        (w - iw) * 0.5 / DOWN,
-                        (h - ih) * 0.45 / DOWN,
-                    ));
-                    image.snapshot(&bg, (iw / DOWN) as f64, (ih / DOWN) as f64);
-                    bg.pop();
-                    bg.pop();
-                    bg.restore();
+                    if let Some(blurred) = super::lookup_backdrop(image) {
+                        bg.append_texture(
+                            &blurred,
+                            &graphene::Rect::new((w - iw) * 0.5, (h - ih) * 0.45, iw, ih),
+                        );
+                    } else {
+                        // Fallback blur at 1/4 resolution for paintables not registered via ArtCache.
+                        const DOWN: f32 = 4.0;
+                        bg.save();
+                        bg.push_clip(&bounds);
+                        bg.scale(DOWN, DOWN);
+                        bg.push_blur((28. / DOWN) as f64);
+                        bg.translate(&graphene::Point::new(
+                            (w - iw) * 0.5 / DOWN,
+                            (h - ih) * 0.45 / DOWN,
+                        ));
+                        image.snapshot(&bg, (iw / DOWN) as f64, (ih / DOWN) as f64);
+                        bg.pop();
+                        bg.pop();
+                        bg.restore();
+                    }
                     bg.append_linear_gradient(
                         &bounds,
                         &graphene::Point::new(0., 0.),
@@ -264,7 +319,7 @@ mod sleeve {
                     0.,
                     7. + lift * 9.,
                     0.,
-                    18. + lift * 10.,
+                    22.,
                 );
             }
             // Always snapshot the child so GTK keeps it in the invalidation chain
@@ -335,6 +390,13 @@ impl Sleeve {
     pub fn child(&self) -> gtk::Widget {
         self.imp().child.borrow().as_ref().unwrap().clone()
     }
+    pub fn visual_pose(&self) -> (f32, f32, f32, f32) {
+        let (x, y, lift) = self.imp().pose.get();
+        (x, y, lift, self.imp().rest.get())
+    }
+    pub fn rest_angle(&self) -> f32 {
+        self.imp().rest.get()
+    }
     pub fn reset(&self) {
         self.imp()
             .generation
@@ -366,20 +428,20 @@ impl Sleeve {
             return;
         }
         let generation = self.imp().generation.get();
-        let last = Cell::new(std::time::Instant::now());
-        self.add_tick_callback(move |w, _| {
+        let prev_us = Cell::new(None::<i64>);
+        self.add_tick_callback(move |w, clock| {
             if w.imp().generation.get() != generation || !w.is_mapped() {
                 w.imp().ticking.set(false);
                 return glib::ControlFlow::Break;
             }
-            let now = std::time::Instant::now();
-            let dt = now
-                .duration_since(last.replace(now))
-                .as_secs_f32()
-                .clamp(0.001, 0.1);
+            let now = clock.frame_time();
+            let dt = match prev_us.replace(Some(now)) {
+                Some(prev) => ((now - prev) as f32 * 1e-6).clamp(0.0005, 0.034),
+                None => (clock_refresh_us(clock) as f32 * 1e-6).clamp(0.002, 0.020),
+            };
             let (tx, ty, tl) = w.imp().target.get();
             let (cx, cy, cl) = w.imp().pose.get();
-            let rate = if tl == 0. { 10. } else { 18. };
+            let rate = if tl == 0. { 12. } else { 22. };
             let k = 1. - (-dt * rate).exp();
             let nx = cx + (tx - cx) * k;
             let ny = cy + (ty - cy) * k;
@@ -397,30 +459,35 @@ impl Sleeve {
     }
 }
 
-/// One reveal per navigation, with no idle animation and no retained source page.
+/// One VSync-paced reveal per navigation, with no idle animation and no retained source page.
 pub fn reveal(widget: &impl IsA<gtk::Widget>) {
     if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
         return;
     }
-    widget.set_opacity(0.18);
-    let weak = widget.as_ref().downgrade();
-    widget.add_tick_callback(move |_, _| {
-        if let Some(w) = weak.upgrade() {
-            if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
-                w.set_opacity(1.);
-                return glib::ControlFlow::Break;
-            }
-            let weak = w.downgrade();
-            let target = adw::CallbackAnimationTarget::new(move |v| {
-                if let Some(w) = weak.upgrade() {
-                    w.set_opacity(v);
-                }
-            });
-            let a = adw::TimedAnimation::new(&w, 0.18, 1., 220, target);
-            a.set_easing(adw::Easing::EaseOutCubic);
-            a.play();
-            // Adwaita retains a playing animation until completion.
+    widget.set_opacity(0.22);
+    let elapsed_us = Cell::new(0i64);
+    let last_us = Cell::new(None::<i64>);
+    const DURATION_US: i64 = 180_000;
+    widget.add_tick_callback(move |w, clock| {
+        if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+            w.set_opacity(1.);
+            return glib::ControlFlow::Break;
         }
-        glib::ControlFlow::Break
+        let now = clock.frame_time();
+        let max_dt = (clock_refresh_us(clock) * 2).clamp(8_500, 34_000);
+        let dt = match last_us.replace(Some(now)) {
+            Some(prev) => (now - prev).clamp(0, max_dt),
+            None => clock_refresh_us(clock).clamp(3_333, 12_000),
+        };
+        let elapsed = elapsed_us.get().saturating_add(dt);
+        elapsed_us.set(elapsed);
+        if elapsed >= DURATION_US {
+            w.set_opacity(1.);
+            return glib::ControlFlow::Break;
+        }
+        let u = (elapsed as f64 / DURATION_US as f64).clamp(0., 1.);
+        let ease = 1. - (1. - u).powi(3);
+        w.set_opacity(0.22 + 0.78 * ease);
+        glib::ControlFlow::Continue
     });
 }

@@ -1,5 +1,5 @@
 Name:           flacker
-Version:        1.1.1
+Version:        1.1.2
 Release:        1%{?dist}
 Summary:        Offline high-resolution FLAC player for GNOME
 License:        GPL-3.0-or-later AND OFL-1.1
@@ -63,6 +63,14 @@ make install DESTDIR=%{buildroot} PREFIX=%{_prefix}
 %{_datadir}/metainfo/io.github.gap19.FLACker.metainfo.xml
 
 %changelog
+* Mon Dec 21 2026 Gabriel Aleixo <gabriel@aleixo.net> - 1.1.2-1
+- High-refresh-rate (144–300 Hz) transition overhaul: pre-blurred Stage
+  backdrops decoded on artwork workers, zero-copy gdk::MemoryTexture and O(1)
+  artwork LRU, cached GSK shadow blurs, VSync FrameClock timing with dt
+  clamping, C2-smooth 210 ms cover glide with hover lift/tilt continuity,
+  Now playing <-> Album cover transitions, deferred mid-flight texture uploads,
+  frame-clock scroll restoration and ballistic meter, and snappier CSS hover.
+
 * Mon Dec 21 2026 Gabriel Aleixo <gabriel@aleixo.net> - 1.1.1-1
 - Seamless frame-0 album cover transition (eliminating the empty sleeve box,
   cold hero decode stall and black Stage flash), 4x downsampled backdrop blur,

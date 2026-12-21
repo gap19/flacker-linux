@@ -17,6 +17,7 @@
  <supports><control>pointing</control><control>keyboard</control></supports>
  <requires><display_length compare="ge">640</display_length></requires>
  <releases>
+  <release version="1.1.2" date="2026-12-21"><description><p>Fluid 144–300 Hz transitions powered by pre-blurred worker backdrops, cached shadows, zero-copy MemoryTexture, VSync frame-clock pacing, hover lift/tilt continuity, Now playing cover glides and O(1) artwork caching.</p></description></release>
   <release version="1.1.1" date="2026-12-21"><description><p>Seamless album cover transitions with instant thumbnail seeding, downsampled Stage backdrop blur, zero-allocation Sleeve tilt smoothing, smoother tracklist reveal and improved stereo meter contrast.</p></description></release>
   <release version="1.1.0" date="2026-12-21"><description><p>Instant cached library startup, event-driven playback and artwork pipeline, saved playlists manager, consistent filters and refined interface.</p></description></release>
   <release version="1.0.0" date="2026-10-01"><description><p>First public release.</p></description></release>

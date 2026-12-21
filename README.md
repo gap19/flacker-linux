@@ -29,13 +29,13 @@ Prebuilt x86_64 packages are in [`dist/`](dist/). Check them against `dist/SHA25
 **Fedora 44 or newer**
 
 ```sh
-sudo dnf install ./dist/flacker-1.1.1-1.fc44.x86_64.rpm
+sudo dnf install ./dist/flacker-1.1.2-1.fc44.x86_64.rpm
 ```
 
 **Debian 13 (trixie) or newer, Ubuntu 25.04 or newer**
 
 ```sh
-sudo apt install ./dist/flacker_1.1.1-1_amd64.deb
+sudo apt install ./dist/flacker_1.1.2-1_amd64.deb
 ```
 
 Then open **FLACker** from the application menu. On first launch it reads the system Music folder (falling back to `~/Music`); more folders can be added in Preferences. The library is indexed at startup or when you choose **Refresh library**; there is no background folder watching.

@@ -810,7 +810,7 @@ impl Ui {
             "Stereo peak and RMS meter",
         )]);
         let smooth = Rc::new(Cell::new([0f32; 4]));
-        let peak_hold = Rc::new(Cell::new(([0f32; 2], [Instant::now(); 2])));
+        let peak_hold = Rc::new(Cell::new(([0f32; 2], [0i64; 2])));
         let s_draw = smooth.clone();
         let h_draw = peak_hold.clone();
         area.set_draw_func(move |_, cr, width, _| {
@@ -878,22 +878,23 @@ impl Ui {
                     running.set(false);
                     return;
                 };
-                let last = Cell::new(Instant::now());
+                let prev_us = Cell::new(None::<i64>);
                 let smooth = smooth.clone();
                 let peak_hold = peak_hold.clone();
                 let raw_levels = raw_levels.clone();
                 let running = running.clone();
                 let playing = playing.clone();
-                area.add_tick_callback(move |w, _| {
+                area.add_tick_callback(move |w, clock| {
                     if !w.is_mapped() {
                         running.set(false);
                         return glib::ControlFlow::Break;
                     }
-                    let now = Instant::now();
-                    let dt = now
-                        .duration_since(last.replace(now))
-                        .as_secs_f32()
-                        .clamp(0.001, 0.1);
+                    let now = clock.frame_time();
+                    let dt = match prev_us.replace(Some(now)) {
+                        Some(prev) => ((now - prev) as f32 * 1e-6).clamp(0.0005, 0.05),
+                        None => (crate::scene::clock_refresh_us(clock) as f32 * 1e-6)
+                            .clamp(0.002, 0.020),
+                    };
                     let target = if playing.get() {
                         raw_levels.get()
                     } else {
@@ -919,7 +920,7 @@ impl Ui {
                         if cur[c] >= holds[c] {
                             holds[c] = cur[c];
                             hold_at[c] = now;
-                        } else if now.duration_since(hold_at[c]) > Duration::from_millis(600) {
+                        } else if now.saturating_sub(hold_at[c]) > 600_000 {
                             holds[c] *= (-dt * 6.0).exp();
                             if holds[c] < 0.0005 {
                                 holds[c] = 0.;

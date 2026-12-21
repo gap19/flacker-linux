@@ -149,8 +149,12 @@ impl Ui {
         let requested = self.motion.requested.take();
         self.motion.cancel();
         let key = match (&previous, &view) {
-            (View::Albums | View::Artist(_) | View::Recent, View::Album(key)) => Some(key.clone()),
-            (View::Album(key), View::Albums | View::Artist(_) | View::Recent) => Some(key.clone()),
+            (View::Albums | View::Artist(_) | View::Recent | View::Now, View::Album(key)) => {
+                Some(key.clone())
+            }
+            (View::Album(key), View::Albums | View::Artist(_) | View::Recent | View::Now) => {
+                Some(key.clone())
+            }
             _ => None,
         };
         if let Some(key) = key {
@@ -474,15 +478,28 @@ impl Ui {
         {
             let position = *position;
             // GTK may revise its virtualized height after the first allocation.
-            // Restore after the grid settles, then release the frame callback.
-            let frames = Cell::new(0u8);
-            scroll.add_tick_callback(move |scroll, _| {
-                frames.set(frames.get() + 1);
+            // Use frame-clock elapsed time so high-refresh displays wait just as long as 60 Hz.
+            let frames = Cell::new(0u16);
+            let start_us = Cell::new(None::<i64>);
+            scroll.add_tick_callback(move |scroll, clock| {
+                let now = clock.frame_time();
+                let started = match start_us.get() {
+                    Some(s) => s,
+                    None => {
+                        start_us.set(Some(now));
+                        now
+                    }
+                };
+                let elapsed_us = now.saturating_sub(started);
+                frames.set(frames.get().saturating_add(1));
                 let a = scroll.vadjustment();
+                let target = position.min((a.upper() - a.page_size()).max(0.));
                 if frames.get() >= 2 && a.page_size() > 0. && a.upper() > a.page_size() {
-                    a.set_value(position.min((a.upper() - a.page_size()).max(0.)));
+                    a.set_value(target);
                 }
-                if frames.get() >= 8 {
+                if (frames.get() >= 3 && (a.value() - target).abs() < 0.5 && elapsed_us >= 35_000)
+                    || (frames.get() >= 6 && elapsed_us >= 110_000)
+                {
                     glib::ControlFlow::Break
                 } else {
                     glib::ControlFlow::Continue
@@ -977,6 +994,7 @@ impl Ui {
         let info = gtk::Box::new(gtk::Orientation::Vertical, if compact { 6 } else { 12 });
         info.set_hexpand(true);
         let picture = gtk::Picture::new();
+        picture.set_widget_name(&format!("cover:{}", track.album_key()));
         picture.set_content_fit(gtk::ContentFit::Contain);
         picture.set_size_request(
             if compact { 104 } else { 280 },
@@ -1081,6 +1099,7 @@ impl Ui {
         stage.add_css_class("listening-stage");
         stage.set_vexpand(true);
         self.content.append(&stage);
+        self.motion.arrive(track.album_key(), &picture, false);
         self.now_parts.replace(Some(NowParts {
             stage: stage.upcast_ref::<gtk::Widget>().downgrade(),
             compact,
@@ -1107,6 +1126,9 @@ impl Ui {
         if parts.compact != compact || parts.stage.upgrade().and_then(|w| w.parent()).is_none() {
             return false;
         }
+        parts
+            .picture
+            .set_widget_name(&format!("cover:{}", track.album_key()));
         self.art.borrow_mut().request(
             &parts.picture,
             &track,

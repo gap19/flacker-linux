@@ -2,6 +2,16 @@
 
 All notable changes to FLACker for Linux are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.2 — 2026-12-21
+
+High-refresh-rate (144–300 Hz) fluidity and transition overhaul.
+
+- **Zero per-frame Stage blur:** artwork workers now pre-blur a compact 128 px RGBA backdrop off the main thread (3 separable 7-tap box blur passes), and `Stage` blits it directly with `append_texture` instead of executing a `GskBlurNode` pass on every animation frame.
+- **Zero-copy textures and $O(1)$ artwork cache:** `ArtCache` uploads decoded covers via `gdk::MemoryTexture`, tracks LRU order with a `BTreeMap` (warm entries always evict before visible ones) and replaces linear deque scans with $O(1)$ `HashMap` lookups and `by_track` fallback seeding. Texture uploads are deferred while a cover transition is active and drained immediately via `wake::rearm()` on completion.
+- **Cached shadows and lifted pose continuity:** `Sleeve` uses a constant 22 px shadow blur radius and `CoverMotion` renders its outset shadow in canonical 320 px coordinates for high GSK 9-slice cache hit rates. Clicking a hovered or tilted cover preserves its lifted scale, vertical offset and rotation angle on frame 0 without snapping.
+- **VSync `FrameClock` pacing (144–300 Hz):** `Motion`, `SlideRow`, `Sleeve::pose`, `scene::reveal`, `remember_scroll` and `meter_widget` are driven by `gdk::FrameClock::frame_time()` with `dt` clamping, eliminating post-layout jumps and raw frame-count timing drift across refresh rates. The cover glide uses a $C^2$-smooth 210 ms curve with immediate frame-1 progress, and now glides between `Now playing` and `Album` as well.
+- **Responsive hover styling:** tightened button and card CSS hover transitions to 90–100 ms `ease-out`.
+
 ## 1.1.1 — 2026-12-21
 
 Album cover transition and visual polish fix.

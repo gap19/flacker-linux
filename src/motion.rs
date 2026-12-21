@@ -8,13 +8,29 @@ pub struct Anchor {
     pub key: String,
     pub bounds: graphene::Rect,
     pub image: gdk::Paintable,
+    /// Visual pose captured from the enclosing `Sleeve`: `(x, y, lift, rest_deg)`.
+    pub pose: (f32, f32, f32, f32),
+}
+
+pub struct Frame {
+    pub image: gdk::Paintable,
+    pub bounds: graphene::Rect,
+    pub pose: (f32, f32, f32, f32),
+}
+
+/// C2-smooth monotonic flight curve tuned for 144–300 Hz: avoids EaseOutCubic's sharp
+/// initial jump while still feeling immediate and settling softly into place.
+fn smooth_flight(u: f32) -> f32 {
+    let u = u.clamp(0., 1.);
+    let inv = 1. - u;
+    1. - inv * inv * inv * (1. + 2.2 * u)
 }
 
 mod imp {
     use super::*;
     #[derive(Default)]
     pub struct CoverMotion {
-        pub frame: RefCell<Option<(gdk::Paintable, graphene::Rect)>>,
+        pub frame: RefCell<Option<Frame>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for CoverMotion {
@@ -25,26 +41,60 @@ mod imp {
     impl ObjectImpl for CoverMotion {}
     impl WidgetImpl for CoverMotion {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            if let Some((image, bounds)) = self.frame.borrow().as_ref() {
-                let rect = super::contain(image, bounds);
-                let rounded = gtk::gsk::RoundedRect::from_rect(rect, 2.);
-                snapshot.append_outset_shadow(
-                    &rounded,
-                    &gdk::RGBA::new(0., 0., 0., 0.26),
-                    0.,
-                    8.,
-                    0.,
-                    19.,
-                );
+            if let Some(f) = self.frame.borrow().as_ref() {
+                let rect = super::contain(&f.image, &f.bounds);
+                let (x, y, lift, rest) = f.pose;
+                let software = self
+                    .obj()
+                    .native()
+                    .and_then(|n| n.renderer())
+                    .is_some_and(|r| r.is::<gtk::gsk::CairoRenderer>());
                 snapshot.save();
-                snapshot.translate(&graphene::Point::new(rect.x(), rect.y()));
-                image.snapshot(snapshot, rect.width() as f64, rect.height() as f64);
+                snapshot.translate(&graphene::Point::new(
+                    rect.x() + rect.width() * 0.5,
+                    rect.y() + rect.height() * 0.5,
+                ));
+                if software {
+                    snapshot.rotate((x * 2. - y) * lift);
+                } else if lift > 0.001 {
+                    snapshot.perspective(900.);
+                    snapshot.rotate_3d(-y * lift * 10., &graphene::Vec3::new(1., 0., 0.));
+                    snapshot.rotate_3d(x * lift * 12., &graphene::Vec3::new(0., 1., 0.));
+                }
+                if rest.abs() > 0.001 {
+                    snapshot.rotate(rest);
+                }
+                snapshot.translate(&graphene::Point::new(
+                    -rect.width() * 0.5,
+                    -rect.height() * 0.5,
+                ));
+                // Render the outset shadow in canonical 320px coordinates so GSK reuses
+                // its 9-slice shadow blur cache on every frame of the flight.
+                let max_edge = rect.width().max(rect.height()).max(1.);
+                let uw = (rect.width() / max_edge * 320.).max(1.);
+                let uh = (rect.height() / max_edge * 320.).max(1.);
+                snapshot.save();
+                snapshot.scale(rect.width() / uw, rect.height() / uh);
+                snapshot.append_outset_shadow(
+                    &gtk::gsk::RoundedRect::from_rect(graphene::Rect::new(0., 0., uw, uh), 2.),
+                    &gdk::RGBA::new(0., 0., 0., 0.23 + lift * 0.17),
+                    0.,
+                    7. + lift * 9.,
+                    0.,
+                    22.,
+                );
                 snapshot.restore();
+                f.image
+                    .snapshot(snapshot, rect.width() as f64, rect.height() as f64);
                 snapshot.append_border(
-                    &rounded,
+                    &gtk::gsk::RoundedRect::from_rect(
+                        graphene::Rect::new(0., 0., rect.width(), rect.height()),
+                        2.,
+                    ),
                     &[1., 1., 1., 1.],
                     &[gdk::RGBA::new(0.5, 0.56, 0.58, 0.22); 4],
                 );
+                snapshot.restore();
             }
         }
     }
@@ -101,7 +151,6 @@ mod row {
         pub child: RefCell<Option<gtk::Box>>,
         pub offset: Cell<f32>,
         pub generation: Cell<u64>,
-        pub animation: RefCell<Option<adw::TimedAnimation>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for SlideRow {
@@ -111,9 +160,7 @@ mod row {
     }
     impl ObjectImpl for SlideRow {
         fn dispose(&self) {
-            if let Some(a) = self.animation.take() {
-                a.pause();
-            }
+            self.generation.set(self.generation.get().wrapping_add(1));
             if let Some(child) = self.child.take() {
                 child.unparent();
             }
@@ -159,9 +206,6 @@ impl SlideRow {
         self.imp()
             .generation
             .set(self.imp().generation.get().wrapping_add(1));
-        if let Some(a) = self.imp().animation.take() {
-            a.pause();
-        }
         self.imp().offset.set(0.);
         self.queue_draw();
     }
@@ -171,28 +215,31 @@ impl SlideRow {
             return;
         }
         let generation = self.imp().generation.get();
-        self.add_tick_callback(move |w, _| {
+        let elapsed_us = Cell::new(0i64);
+        let last_us = Cell::new(None::<i64>);
+        const DURATION_US: i64 = 170_000;
+        self.add_tick_callback(move |w, clock| {
             if !w.is_mapped() || w.imp().generation.get() != generation {
                 return glib::ControlFlow::Break;
             }
+            let now = clock.frame_time();
+            let max_dt = (crate::scene::clock_refresh_us(clock) * 2).clamp(8_500, 34_000);
+            let dt = match last_us.replace(Some(now)) {
+                Some(prev) => (now - prev).clamp(0, max_dt),
+                None => crate::scene::clock_refresh_us(clock).clamp(3_333, 12_000),
+            };
+            let elapsed = elapsed_us.get().saturating_add(dt);
+            elapsed_us.set(elapsed);
+            if elapsed >= DURATION_US {
+                w.reset();
+                return glib::ControlFlow::Break;
+            }
+            let u = (elapsed as f32 / DURATION_US as f32).clamp(0., 1.);
+            let ease = 1. - (1. - u).powi(3);
             let distance = rows.clamp(-2, 2) as f32 * w.height() as f32;
-            let weak = w.downgrade();
-            let target = adw::CallbackAnimationTarget::new(move |v| {
-                if let Some(w) = weak.upgrade() {
-                    w.imp().offset.set(distance * (1. - v as f32));
-                    w.queue_draw();
-                }
-            });
-            let a = adw::TimedAnimation::new(w, 0., 1., 180, target);
-            let weak = w.downgrade();
-            a.connect_done(move |_| {
-                if let Some(w) = weak.upgrade() {
-                    w.reset();
-                }
-            });
-            w.imp().animation.replace(Some(a.clone()));
-            a.play();
-            glib::ControlFlow::Break
+            w.imp().offset.set(distance * (1. - ease));
+            w.queue_draw();
+            glib::ControlFlow::Continue
         });
     }
 }
@@ -217,7 +264,7 @@ pub struct Motion {
     pub pending: RefCell<Option<Anchor>>,
     pub requested: RefCell<Option<Anchor>>,
     generation: Cell<u64>,
-    animation: RefCell<Option<adw::TimedAnimation>>,
+    flying: Cell<bool>,
     hidden: RefCell<Vec<glib::WeakRef<gtk::Picture>>>,
     claimed: Cell<bool>,
     pub from_feature: Cell<bool>,
@@ -226,11 +273,10 @@ pub struct Motion {
 }
 impl Motion {
     pub fn cancel(&self) {
+        let was_active = self.is_active();
         self.generation.set(self.generation.get().wrapping_add(1));
         self.claimed.set(false);
-        if let Some(a) = self.animation.take() {
-            a.pause();
-        }
+        self.flying.set(false);
         for weak in self.hidden.borrow_mut().drain(..) {
             if let Some(w) = weak.upgrade() {
                 set_cover_opacity(&w, 1.);
@@ -240,6 +286,10 @@ impl Motion {
         self.layer.queue_draw();
         self.pending.take();
         self.requested.take();
+        if was_active {
+            // Drain any ArtCache results deferred while the cover was flying.
+            crate::wake::rearm();
+        }
     }
     /// Pin the outgoing cover on the overlay immediately so there is no blank frame
     /// while the destination view is laid out.
@@ -248,10 +298,11 @@ impl Motion {
             return;
         }
         self.claimed.set(false);
-        self.layer
-            .imp()
-            .frame
-            .replace(Some((anchor.image.clone(), anchor.bounds)));
+        self.layer.imp().frame.replace(Some(Frame {
+            image: anchor.image.clone(),
+            bounds: anchor.bounds,
+            pose: anchor.pose,
+        }));
         self.pending.replace(Some(anchor));
         self.layer.queue_draw();
     }
@@ -268,13 +319,28 @@ impl Motion {
         {
             return None;
         }
+        let pose = crate::scene::parent_sleeve(picture.upcast_ref())
+            .map_or((0., 0., 0., 0.), |s| s.visual_pose());
+        let sc = 1. + pose.2 * 0.035;
+        let dy = -pose.2 * 12.;
+        let cx = bounds.x() + bounds.width() * 0.5;
+        let cy = bounds.y() + bounds.height() * 0.5 + dy;
+        let w = bounds.width() * sc;
+        let h = bounds.height() * sc;
         Some(Anchor {
             key,
-            bounds,
+            bounds: graphene::Rect::new(cx - w * 0.5, cy - h * 0.5, w, h),
             image: picture.paintable()?,
+            pose,
         })
     }
-    pub fn animate(self: &std::rc::Rc<Self>, from: Anchor, picture: &gtk::Picture, duration: u32) {
+    pub fn animate(
+        self: &std::rc::Rc<Self>,
+        from: Anchor,
+        picture: &gtk::Picture,
+        duration_ms: u32,
+        initial_clock: Option<&gdk::FrameClock>,
+    ) {
         if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
             self.cancel();
             return;
@@ -287,7 +353,11 @@ impl Motion {
             self.cancel();
             return;
         }
+        let duration_us = (duration_ms as i64) * 1000;
+        let dest_rest =
+            crate::scene::parent_sleeve(picture.upcast_ref()).map_or(0., |s| s.rest_angle());
         self.started.set(self.started.get() + 1);
+        self.flying.set(true);
         let size = (self.layer.width(), self.layer.height());
         {
             let mut hidden = self.hidden.borrow_mut();
@@ -298,48 +368,103 @@ impl Motion {
         set_cover_opacity(picture, 0.);
         let dest = picture.downgrade();
         let last_to = Cell::new(initial_to);
+        let elapsed_us = Cell::new(0i64);
+        let last_us = Cell::new(None::<i64>);
+        let generation = self.generation.get();
+        let write_frame = |m: &Motion, progress: f32| {
+            let to = if let Some(p) = dest.upgrade().filter(|p| p.is_mapped()) {
+                p.compute_bounds(&m.layer)
+                    .filter(|r| r.width() > 0. && r.height() > 0.)
+                    .inspect(|r| last_to.set(*r))
+                    .unwrap_or_else(|| last_to.get())
+            } else {
+                last_to.get()
+            };
+            let lerp = |a, b| a + (b - a) * progress;
+            let bounds = graphene::Rect::new(
+                lerp(from.bounds.x(), to.x()),
+                lerp(from.bounds.y(), to.y()),
+                lerp(from.bounds.width(), to.width()),
+                lerp(from.bounds.height(), to.height()),
+            );
+            let pose = (
+                lerp(from.pose.0, 0.),
+                lerp(from.pose.1, 0.),
+                lerp(from.pose.2, 0.),
+                lerp(from.pose.3, dest_rest),
+            );
+            // Keep the outgoing paintable for the full 210ms flight to avoid mid-flight
+            // texture swaps or integer aspect-ratio jumps.
+            m.layer.imp().frame.replace(Some(Frame {
+                image: from.image.clone(),
+                bounds,
+                pose,
+            }));
+            m.layer.queue_draw();
+        };
+        if let Some(clock) = initial_clock {
+            let first_dt = crate::scene::clock_refresh_us(clock).clamp(3_333, 12_000);
+            elapsed_us.set(first_dt);
+            last_us.set(Some(clock.frame_time()));
+            write_frame(self, smooth_flight(first_dt as f32 / duration_us as f32));
+        }
         let weak = std::rc::Rc::downgrade(self);
-        let target = adw::CallbackAnimationTarget::new(move |v| {
-            if let Some(m) = weak.upgrade() {
-                if (m.layer.width(), m.layer.height()) != size {
-                    m.cancel();
-                    return;
-                }
-                let (to, image) = if let Some(p) = dest.upgrade().filter(|p| p.is_mapped()) {
-                    let b = p
-                        .compute_bounds(&m.layer)
-                        .filter(|r| r.width() > 0. && r.height() > 0.)
-                        .inspect(|r| last_to.set(*r))
-                        .unwrap_or_else(|| last_to.get());
-                    let img = p.paintable().unwrap_or_else(|| from.image.clone());
-                    (b, img)
-                } else {
-                    (last_to.get(), from.image.clone())
-                };
-                let t = v as f32;
-                let lerp = |a, b| a + (b - a) * t;
-                let rect = graphene::Rect::new(
-                    lerp(from.bounds.x(), to.x()),
-                    lerp(from.bounds.y(), to.y()),
-                    lerp(from.bounds.width(), to.width()),
-                    lerp(from.bounds.height(), to.height()),
-                );
-                m.layer.imp().frame.replace(Some((image, rect)));
-                m.layer.queue_draw();
+        self.layer.add_tick_callback(move |_, clock| {
+            let Some(m) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if m.generation.get() != generation || !m.flying.get() {
+                return glib::ControlFlow::Break;
             }
-        });
-        let a = adw::TimedAnimation::new(&self.layer, 0., 1., duration, target);
-        a.set_easing(adw::Easing::EaseOutCubic);
-        a.set_follow_enable_animations_setting(true);
-        let weak = std::rc::Rc::downgrade(self);
-        a.connect_done(move |_| {
-            if let Some(m) = weak.upgrade() {
+            if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
+                || (m.layer.width(), m.layer.height()) != size
+            {
+                m.cancel();
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let max_dt = (crate::scene::clock_refresh_us(clock) * 2).clamp(8_500, 34_000);
+            let dt = match last_us.replace(Some(now)) {
+                Some(prev) => (now - prev).clamp(0, max_dt),
+                None => crate::scene::clock_refresh_us(clock).clamp(3_333, 12_000),
+            };
+            let elapsed = elapsed_us.get().saturating_add(dt);
+            elapsed_us.set(elapsed);
+            if elapsed >= duration_us {
                 m.completed.set(m.completed.get() + 1);
                 m.cancel();
+                return glib::ControlFlow::Break;
             }
+            let t = smooth_flight(elapsed as f32 / duration_us as f32);
+            let to = if let Some(p) = dest.upgrade().filter(|p| p.is_mapped()) {
+                p.compute_bounds(&m.layer)
+                    .filter(|r| r.width() > 0. && r.height() > 0.)
+                    .inspect(|r| last_to.set(*r))
+                    .unwrap_or_else(|| last_to.get())
+            } else {
+                last_to.get()
+            };
+            let lerp = |a, b| a + (b - a) * t;
+            let bounds = graphene::Rect::new(
+                lerp(from.bounds.x(), to.x()),
+                lerp(from.bounds.y(), to.y()),
+                lerp(from.bounds.width(), to.width()),
+                lerp(from.bounds.height(), to.height()),
+            );
+            let pose = (
+                lerp(from.pose.0, 0.),
+                lerp(from.pose.1, 0.),
+                lerp(from.pose.2, 0.),
+                lerp(from.pose.3, dest_rest),
+            );
+            m.layer.imp().frame.replace(Some(Frame {
+                image: from.image.clone(),
+                bounds,
+                pose,
+            }));
+            m.layer.queue_draw();
+            glib::ControlFlow::Continue
         });
-        self.animation.replace(Some(a.clone()));
-        a.play();
     }
     /// Hide the destination immediately and begin flying once its bounds are ready
     /// (waiting briefly for scroll restoration only when returning to a scrolled grid).
@@ -366,16 +491,26 @@ impl Motion {
         let weak = std::rc::Rc::downgrade(self);
         let destination = picture.downgrade();
         let generation = self.generation.get();
-        let ticks = Cell::new(0u8);
+        let ticks = Cell::new(0u16);
+        let start_us = Cell::new(None::<i64>);
         let prev_y = Cell::new(None::<f32>);
-        self.layer.add_tick_callback(move |_, _| {
+        self.layer.add_tick_callback(move |_, clock| {
             let Some(m) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             if m.generation.get() != generation {
                 return glib::ControlFlow::Break;
             }
-            ticks.set(ticks.get() + 1);
+            let now = clock.frame_time();
+            let started = match start_us.get() {
+                Some(s) => s,
+                None => {
+                    start_us.set(Some(now));
+                    now
+                }
+            };
+            let elapsed_us = now.saturating_sub(started);
+            ticks.set(ticks.get().saturating_add(1));
             let t = ticks.get();
             if let Some(p) = destination
                 .upgrade()
@@ -387,7 +522,8 @@ impl Motion {
                 {
                     let stable = if wait_scroll {
                         let prev = prev_y.replace(Some(bounds.y()));
-                        (t >= 2 && prev.is_some_and(|y| (y - bounds.y()).abs() < 1.0)) || t >= 6
+                        (t >= 2 && prev.is_some_and(|y| (y - bounds.y()).abs() < 1.0))
+                            || (t >= 2 && elapsed_us >= 45_000)
                     } else {
                         true
                     };
@@ -399,7 +535,7 @@ impl Motion {
                         if offscreen {
                             m.cancel();
                         } else if let Some(anchor) = m.pending.take() {
-                            m.animate(anchor, &p, 240);
+                            m.animate(anchor, &p, 210, Some(clock));
                         } else {
                             m.cancel();
                         }
@@ -407,7 +543,7 @@ impl Motion {
                     }
                 }
             }
-            if t >= 10 {
+            if t >= 6 && elapsed_us >= 160_000 {
                 m.cancel();
                 glib::ControlFlow::Break
             } else {
@@ -418,7 +554,7 @@ impl Motion {
     }
 
     pub fn is_active(&self) -> bool {
-        self.animation.borrow().is_some()
+        self.flying.get()
             || !self.hidden.borrow().is_empty()
             || self.pending.borrow().is_some()
             || self.layer.imp().frame.borrow().is_some()
@@ -431,24 +567,54 @@ impl Motion {
         }
         let weak = std::rc::Rc::downgrade(self);
         let generation = self.generation.get();
-        let frames = Cell::new(0);
-        self.layer.add_tick_callback(move |_, _| {
+        let frames = Cell::new(0u16);
+        let start_us = Cell::new(None::<i64>);
+        self.layer.add_tick_callback(move |_, clock| {
             let Some(m) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if generation != m.generation.get() || m.animation.borrow().is_some() {
+            if generation != m.generation.get() || m.flying.get() {
                 return glib::ControlFlow::Break;
             }
             if m.pending.borrow().is_none() && m.layer.imp().frame.borrow().is_none() {
                 return glib::ControlFlow::Break;
             }
-            frames.set(frames.get() + 1);
-            if frames.get() >= 10 {
+            let now = clock.frame_time();
+            let started = match start_us.get() {
+                Some(s) => s,
+                None => {
+                    start_us.set(Some(now));
+                    now
+                }
+            };
+            let elapsed_us = now.saturating_sub(started);
+            frames.set(frames.get().saturating_add(1));
+            if frames.get() >= 6 && elapsed_us >= 160_000 {
                 m.cancel();
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_flight_is_monotonic_and_bounded_at_300hz() {
+        assert_eq!(smooth_flight(0.), 0.);
+        assert_eq!(smooth_flight(1.), 1.);
+        let mut prev = 0.;
+        let steps = 300;
+        for i in 1..=steps {
+            let u = i as f32 / steps as f32;
+            let v = smooth_flight(u);
+            assert!(v >= prev, "non-monotonic at u={u}: {v} < {prev}");
+            assert!(v - prev < 0.03, "step too large at u={u}: {}", v - prev);
+            prev = v;
+        }
     }
 }
