@@ -29,12 +29,18 @@ struct Transport {
     /// Counts only real track changes; a seek or output switch rebuilds the pipeline
     /// (and bumps `serial`) but keeps the same track.
     track_serial: u64,
+    /// Monotonic counter bumped whenever the queue contents, order, current index or modes change.
+    queue_revision: u64,
     last_started: Option<(usize, std::path::PathBuf)>,
     group: Option<gst::GroupId>,
     volume: f64,
+    muted: bool,
     replaygain: String,
 }
 impl Transport {
+    fn bump_queue(&mut self) {
+        self.queue_revision = self.queue_revision.wrapping_add(1);
+    }
     fn remap(&mut self, map: impl Fn(usize) -> Option<usize>) {
         for q in [&mut self.queue, &mut self.scheduled] {
             q.index = q.index.and_then(&map);
@@ -105,6 +111,7 @@ impl Transport {
         // stopped state) is not a new track; a gapless successor always is (even Repeat One).
         if gapless || now != self.last_started {
             self.track_serial = self.track_serial.wrapping_add(1);
+            self.bump_queue();
         }
         self.last_started = now;
     }
@@ -115,6 +122,7 @@ pub struct Player {
     pub playing: bool,
     pub loaded: bool,
     pub volume: f64,
+    pub muted: bool,
     pub replaygain: String,
     bus: gst::Bus,
     pub output: String,
@@ -188,14 +196,36 @@ impl Player {
         // Commit the audible stream and its gain on the streaming boundary, before
         // buffers reach the sink. GTK only observes this state from its own thread.
         bus.set_sync_handler(move |_, message| {
-            if let gst::MessageView::StreamStart(stream) = message.view() {
-                if let (Ok(mut state), Some(pipeline)) = (state.lock(), pipeline.upgrade()) {
-                    state.stream_started(stream.group_id());
-                    let volume =
-                        effective_volume(state.queue.current(), state.volume, &state.replaygain);
-                    drop(state);
-                    pipeline.set_property("volume", volume);
+            let mut wake = false;
+            match message.view() {
+                gst::MessageView::StreamStart(stream) => {
+                    if let (Ok(mut state), Some(pipeline)) = (state.lock(), pipeline.upgrade()) {
+                        state.stream_started(stream.group_id());
+                        let volume = effective_volume(
+                            state.queue.current(),
+                            state.volume,
+                            &state.replaygain,
+                            state.muted,
+                        );
+                        drop(state);
+                        pipeline.set_property("volume", volume);
+                    }
+                    wake = true;
                 }
+                gst::MessageView::AsyncDone(_)
+                | gst::MessageView::Eos(_)
+                | gst::MessageView::Error(_) => wake = true,
+                gst::MessageView::StateChanged(_) => {
+                    if let Some(pipeline) = pipeline.upgrade() {
+                        if message.src().is_some_and(|src| src == &pipeline) {
+                            wake = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if wake {
+                crate::wake::rearm();
             }
             gst::BusSyncReply::Pass
         });
@@ -205,6 +235,7 @@ impl Player {
             playing: false,
             loaded: false,
             volume: 0.8,
+            muted: false,
             replaygain: "off".into(),
             bus,
             output: String::new(),
@@ -246,16 +277,40 @@ impl Player {
     pub fn queue_len(&self) -> usize {
         self.transport.lock().unwrap().queue.tracks.len()
     }
+    pub fn queue_revision(&self) -> u64 {
+        self.transport.lock().unwrap().queue_revision
+    }
+    /// Whether Next and Previous can act, accounting for shuffle cycles, play-next priority
+    /// and playback history rather than only physical queue indices.
+    pub fn navigation_caps(&self) -> (bool, bool) {
+        let s = self.transport.lock().unwrap();
+        if s.queue.current().is_none() {
+            return (false, false);
+        }
+        let can_next = !s.priority.is_empty()
+            || s.queue.repeat == crate::model::Repeat::All
+            || if s.queue.shuffle {
+                !s.queue.shuffle_remaining.is_empty()
+                    || s.queue.index.is_some_and(|cur| {
+                        (0..s.queue.tracks.len()).any(|i| i != cur && !s.queue.history.contains(&i))
+                    })
+            } else {
+                s.queue.index.is_some_and(|i| i + 1 < s.queue.tracks.len())
+            };
+        let has_prev = !s.queue.history.is_empty() || s.queue.index.is_some_and(|i| i > 0);
+        drop(s);
+        (can_next, has_prev || self.position() > 3.)
+    }
     pub fn queue(&self) -> Queue {
         self.transport.lock().unwrap().queue.clone()
     }
     pub fn restore(&mut self, queue: Queue, position: f64) {
-        self.transport.lock().unwrap().priority.clear();
-        {
-            let mut state = self.transport.lock().unwrap();
-            state.scheduled = queue.clone();
-            state.queue = queue;
-        }
+        let mut state = self.transport.lock().unwrap();
+        state.priority.clear();
+        state.scheduled = queue.clone();
+        state.queue = queue;
+        state.bump_queue();
+        drop(state);
         self.restore_seek = Some(position);
     }
     pub fn current(&self) -> Option<Track> {
@@ -264,8 +319,12 @@ impl Player {
     pub fn set_queue(&mut self, tracks: Vec<Track>, index: usize) -> Result<(), String> {
         self.reset()?;
         self.undo = None;
-        self.transport.lock().unwrap().priority.clear();
-        self.transport.lock().unwrap().queue.replace(tracks, index);
+        {
+            let mut s = self.transport.lock().unwrap();
+            s.priority.clear();
+            s.queue.replace(tracks, index);
+            s.bump_queue();
+        }
         self.restore_seek = None;
         self.start()
     }
@@ -370,7 +429,9 @@ impl Player {
                     let Some(i) = next else {
                         return Err(format!("File unavailable: {}", t.path.display()));
                     };
-                    self.transport.lock().unwrap().queue.advance_to(i);
+                    let mut s = self.transport.lock().unwrap();
+                    s.queue.advance_to(i);
+                    s.bump_queue();
                 }
                 _ => return self.start(),
             }
@@ -384,7 +445,11 @@ impl Player {
         };
         let Some(i) = next else { return Ok(()) };
         self.reset()?;
-        self.transport.lock().unwrap().queue.advance_to(i);
+        {
+            let mut s = self.transport.lock().unwrap();
+            s.queue.advance_to(i);
+            s.bump_queue();
+        }
         self.start_playable()
     }
     pub fn previous(&mut self) -> Result<(), String> {
@@ -396,7 +461,11 @@ impl Player {
             return self.seek(0.);
         };
         self.reset()?;
-        self.transport.lock().unwrap().queue.index = Some(i);
+        {
+            let mut s = self.transport.lock().unwrap();
+            s.queue.index = Some(i);
+            s.bump_queue();
+        }
         self.start_playable()
     }
     pub fn jump(&mut self, i: usize) -> Result<(), String> {
@@ -404,7 +473,11 @@ impl Player {
             return Ok(());
         }
         self.reset()?;
-        self.transport.lock().unwrap().queue.advance_to(i);
+        {
+            let mut s = self.transport.lock().unwrap();
+            s.queue.advance_to(i);
+            s.bump_queue();
+        }
         self.start_playable()
     }
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
@@ -506,11 +579,23 @@ impl Player {
             |t| t.nseconds() as f64 / 1e9,
         )
     }
+    pub fn set_muted(&mut self, muted: bool) {
+        if self.muted != muted {
+            self.muted = muted;
+            self.apply_volume();
+        }
+    }
     pub fn apply_volume(&self) {
         let mut state = self.transport.lock().unwrap();
         state.volume = self.volume;
+        state.muted = self.muted;
         state.replaygain = self.replaygain.clone();
-        let volume = effective_volume(state.queue.current(), self.volume, &self.replaygain);
+        let volume = effective_volume(
+            state.queue.current(),
+            state.volume,
+            &state.replaygain,
+            state.muted,
+        );
         drop(state);
         self.element.set_property("volume", volume);
     }
@@ -520,6 +605,7 @@ impl Player {
         let mut state = self.transport.lock().unwrap();
         state.queue.repeat = repeat.clone();
         state.scheduled.repeat = repeat;
+        state.bump_queue();
         // about-to-finish may already have declined a successor at the end of
         // the queue. Enabling repeat now must still allow another track.
         state.prepare_next(&self.element);
@@ -544,6 +630,7 @@ impl Player {
             .chain(state.pending.iter().copied())
             .take(state.pending.len())
             .collect();
+        state.bump_queue();
         state.prepare_next(&self.element);
         Ok(())
     }
@@ -572,6 +659,7 @@ impl Player {
         let mut s = self.transport.lock().unwrap();
         s.scheduled.tracks.extend(tracks.clone());
         s.queue.tracks.extend(tracks);
+        s.bump_queue();
         s.prepare_next(&self.element);
     }
     pub fn insert(&mut self, index: usize, tracks: Vec<Track>, priority: bool) -> usize {
@@ -591,6 +679,7 @@ impl Player {
                 s.priority.push_front(i);
             }
         }
+        s.bump_queue();
         s.prepare_next(&self.element);
         index
     }
@@ -630,6 +719,7 @@ impl Player {
         s.queue.tracks.insert(to, t);
         let t = s.scheduled.tracks.remove(from);
         s.scheduled.tracks.insert(to, t);
+        s.bump_queue();
         s.prepare_next(&self.element);
         Ok(())
     }
@@ -654,6 +744,7 @@ impl Player {
             });
             s.queue.tracks.remove(index);
             s.scheduled.tracks.remove(index);
+            s.bump_queue();
             s.prepare_next(&self.element);
             self.undo = Some((index, track));
             return Ok(());
@@ -677,6 +768,7 @@ impl Player {
             s.queue.index = (!s.queue.tracks.is_empty())
                 .then_some(index.min(s.queue.tracks.len().saturating_sub(1)));
             s.scheduled = s.queue.clone();
+            s.bump_queue();
             if was_last {
                 drop(s);
                 self.undo = Some((index, track));
@@ -772,7 +864,11 @@ impl Player {
                         (true, Some(f), Some(i)) if self.error_skips < len => {
                             self.error_skips += 1;
                             let path = self.queue().tracks.get(f).map(|t| t.path.clone());
-                            self.transport.lock().unwrap().queue.advance_to(i);
+                            {
+                                let mut s = self.transport.lock().unwrap();
+                                s.queue.advance_to(i);
+                                s.bump_queue();
+                            }
                             if let Some(p) = path {
                                 out.push(Event::Skipped(p, reason));
                             }
@@ -811,7 +907,11 @@ impl Player {
                     let pending = self.transport.lock().unwrap().pending.pop_front();
                     if let Some(i) = pending {
                         let _ = self.reset();
-                        self.transport.lock().unwrap().queue.advance_to(i);
+                        {
+                            let mut s = self.transport.lock().unwrap();
+                            s.queue.advance_to(i);
+                            s.bump_queue();
+                        }
                         if let Err(e) = self.start_playable() {
                             out.push(Event::Error(e));
                         }
@@ -873,7 +973,10 @@ impl Drop for Player {
     }
 }
 
-fn effective_volume(track: Option<&Track>, volume: f64, mode: &str) -> f64 {
+fn effective_volume(track: Option<&Track>, volume: f64, mode: &str, muted: bool) -> f64 {
+    if muted {
+        return 0.;
+    }
     let mut gain = 1.;
     if let Some(track) = track {
         let (db, peak) = match mode {
@@ -1049,8 +1152,34 @@ mod tests {
             peak_album: Some(1.),
             ..Default::default()
         };
-        assert_eq!(effective_volume(Some(&t), 0.8, "off"), 0.8);
-        assert!((effective_volume(Some(&t), 1., "track") - 0.5).abs() < 0.00001);
-        assert_eq!(effective_volume(Some(&t), 1., "album"), 1.);
+        assert_eq!(effective_volume(Some(&t), 0.8, "off", false), 0.8);
+        assert!((effective_volume(Some(&t), 1., "track", false) - 0.5).abs() < 0.00001);
+        assert_eq!(effective_volume(Some(&t), 1., "album", false), 1.);
+        assert_eq!(effective_volume(Some(&t), 1., "album", true), 0.);
+    }
+    #[test]
+    fn navigation_caps_reflect_shuffle_priority_and_history() {
+        let mut p = Player::new(true).unwrap();
+        let mut q = Queue::default();
+        q.replace(vec![Track::default(); 4], 3);
+        q.shuffle = true;
+        p.restore(q, 0.);
+        assert_eq!(p.navigation_caps(), (true, true));
+        {
+            let mut s = p.transport.lock().unwrap();
+            s.queue.shuffle = false;
+            s.queue.history.clear();
+            s.queue.index = Some(3);
+        }
+        assert_eq!(p.navigation_caps(), (false, true));
+        p.play_next(vec![Track::default()]);
+        assert!(p.navigation_caps().0);
+        {
+            let mut s = p.transport.lock().unwrap();
+            s.priority.clear();
+            s.queue.index = Some(0);
+            s.queue.history = vec![2];
+        }
+        assert_eq!(p.navigation_caps(), (true, true));
     }
 }

@@ -131,12 +131,17 @@ impl Ui {
         self.audio_label.replace(None);
         self.lyrics_view.replace(None);
         self.experience.meter.replace(None);
+        self.experience.meter_kick.replace(None);
+        self.track_rows.borrow_mut().clear();
         self.now_parts.replace(None);
     }
     pub(super) fn matches(&self, text: &str) -> bool {
         let q = self.query.borrow().to_lowercase();
-        q.split_whitespace()
-            .all(|term| text.to_lowercase().contains(term))
+        if q.is_empty() {
+            return true;
+        }
+        let haystack = text.to_lowercase();
+        q.split_whitespace().all(|term| haystack.contains(term))
     }
     pub(super) fn render(&self) {
         let view = self.view.borrow().clone();
@@ -210,13 +215,20 @@ impl Ui {
                 self.album_grid(filtered);
             }
             View::Artists => {
+                let filter = self.settings.borrow().experience.filter.clone();
+                let favorite_set = self.favorite_paths.borrow();
+                let active = filter.is_active();
                 let mut map = BTreeMap::<String, (usize, Option<Track>)>::new();
                 for a in self.albums.borrow().iter() {
+                    if active && !a.tracks.iter().any(|t| filter.accepts(t, &favorite_set)) {
+                        continue;
+                    }
                     let entry = map
                         .entry(a.artist.clone())
                         .or_insert_with(|| (0, a.tracks.first().cloned()));
                     entry.0 += 1;
                 }
+                drop(favorite_set);
                 let mut artists: Vec<_> = map
                     .into_iter()
                     .filter(|(artist, _)| self.matches(artist))
@@ -231,15 +243,16 @@ impl Ui {
                         .trim_start_matches(|c: char| !c.is_alphanumeric())
                         .to_lowercase()
                 });
-                self.heading(
+                let h = self.heading(
                     "Artists",
                     &format!(
                         "{} in your collection",
                         presentation::count(artists.len(), "artist", "artists")
                     ),
                 );
+                self.collection_controls(&h);
                 if artists.is_empty() {
-                    self.empty("No artists found", "Change or clear the search.");
+                    self.empty("No artists found", "Change the search or the filters.");
                 } else {
                     self.artist_grid(artists);
                 }
@@ -314,12 +327,14 @@ impl Ui {
                         self.empty("No tracks found", "Change the search or the filters.");
                     }
                 } else {
-                    h.append(&action(
-                        "Play",
-                        "media-playback-start-symbolic",
-                        &self.sender,
-                        Command::Play(ts.clone(), 0),
-                    ));
+                    let ts = Rc::new(ts);
+                    let play = action_button("Play", "media-playback-start-symbolic");
+                    let play_tracks = ts.clone();
+                    let s = self.sender.clone();
+                    play.connect_clicked(move |_| {
+                        let _ = s.send(Command::Play(play_tracks.as_ref().clone(), 0));
+                    });
+                    h.append(&play);
                     self.content.append(&self.track_list(ts, true));
                 }
             }
@@ -506,11 +521,8 @@ impl Ui {
         self.remember_scroll(&scroll);
         self.content.append(&scroll);
     }
-    pub(super) fn track_list(&self, tracks: Vec<Track>, show_album: bool) -> gtk::Box {
-        let tracks = Rc::new(tracks);
-        let strings: Vec<_> = (0..tracks.len()).map(|i| i.to_string()).collect();
-        let refs: Vec<_> = strings.iter().map(String::as_str).collect();
-        let model = gtk::StringList::new(&refs);
+    pub(super) fn track_list(&self, tracks: Rc<Vec<Track>>, show_album: bool) -> gtk::Box {
+        let model = presentation::IndexModel::new(tracks.len() as u32);
         // No selection: a clicked row must not stay tinted after the album moves on; the
         // playing track is shown by its own mark.
         let selection = gtk::NoSelection::new(Some(model));
@@ -523,14 +535,10 @@ impl Ui {
             let item = object.downcast_ref::<gtk::ListItem>().unwrap();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
             row.add_css_class("track-row");
-            {
-                let mut rows = rows.borrow_mut();
-                // Lists are rebuilt as pages change; drop rows that no longer exist.
-                if rows.len() > 512 {
-                    rows.retain(|(w, _)| w.upgrade().is_some());
-                }
-                rows.push((row.downgrade(), Rc::new(RefCell::new(None))));
-            }
+            rows.borrow_mut().insert(
+                row.upcast_ref::<glib::Object>().as_ptr() as usize,
+                (row.downgrade(), Rc::new(RefCell::new(None))),
+            );
             let number = label("", "track-number");
             number.set_xalign(1.);
             number.set_valign(gtk::Align::Center);
@@ -626,13 +634,7 @@ impl Ui {
         let rows = self.track_rows.clone();
         factory.connect_bind(move |_, object| {
             let item = object.downcast_ref::<gtk::ListItem>().unwrap();
-            let i = item
-                .item()
-                .and_downcast::<gtk::StringObject>()
-                .unwrap()
-                .string()
-                .parse::<usize>()
-                .unwrap();
+            let i = item.position() as usize;
             let Some(t) = ts.get(i) else { return };
             let row = item.child().and_downcast::<gtk::Box>().unwrap();
             let number = row.first_child().and_downcast::<gtk::Label>().unwrap();
@@ -650,12 +652,10 @@ impl Ui {
                 .unwrap()
                 .set_text(&if show_album {
                     format!("{}  ·  {}  ·  {}", t.artist, t.album, t.quality())
+                } else if t.artist == t.album_artist || t.artist.is_empty() {
+                    t.quality()
                 } else {
-                    if t.artist == t.album_artist || t.artist.is_empty() {
-                        t.quality()
-                    } else {
-                        format!("{}  ·  {}", t.artist, t.quality())
-                    }
+                    format!("{}  ·  {}", t.artist, t.quality())
                 });
             let star = texts.next_sibling().unwrap();
             star.next_sibling()
@@ -665,8 +665,7 @@ impl Ui {
             row.set_tooltip_text(Some(&t.path.display().to_string()));
             if let Some((_, path)) = rows
                 .borrow()
-                .iter()
-                .find(|(w, _)| w.upgrade().as_ref() == Some(&row))
+                .get(&(row.upcast_ref::<glib::Object>().as_ptr() as usize))
             {
                 path.replace(Some(t.path.clone()));
             }
@@ -889,7 +888,7 @@ impl Ui {
         repertoire.set_hexpand(true);
         repertoire.set_vexpand(true);
         repertoire.append(&label("On this record", "section-title"));
-        repertoire.append(&self.track_list(a.tracks.clone(), false));
+        repertoire.append(&self.track_list(Rc::new(a.tracks.clone()), false));
         if compact {
             repertoire.set_height_request(340);
         }
@@ -1102,6 +1101,20 @@ impl Ui {
         parts.track.replace(track);
         true
     }
+    pub(super) fn refresh_now_queue(&self) -> bool {
+        let queue = self
+            .now_parts
+            .borrow()
+            .as_ref()
+            .filter(|parts| parts.stage.upgrade().and_then(|w| w.parent()).is_some())
+            .map(|parts| parts.queue.clone());
+        if let Some(queue) = queue {
+            self.fill_now_queue(&queue);
+            true
+        } else {
+            false
+        }
+    }
     fn fill_now_queue(&self, queue_box: &gtk::Box) {
         while let Some(c) = queue_box.first_child() {
             queue_box.remove(&c);
@@ -1117,6 +1130,12 @@ impl Ui {
         );
         count.set_hexpand(true);
         queue_head.append(&count);
+        queue_head.append(&action(
+            "Playlists",
+            "view-list-symbolic",
+            &self.sender,
+            Command::Playlists,
+        ));
         queue_head.append(&action(
             "Save playlist",
             "document-save-symbolic",
@@ -1222,9 +1241,7 @@ impl Ui {
         let current = q.index;
         let movement = self.queue_motion.get();
         let tracks = Rc::new(q.tracks);
-        let strings: Vec<_> = (0..tracks.len()).map(|i| i.to_string()).collect();
-        let refs: Vec<_> = strings.iter().map(String::as_str).collect();
-        let model = gtk::StringList::new(&refs);
+        let model = presentation::IndexModel::new(tracks.len() as u32);
         let selection = gtk::SingleSelection::new(Some(model));
         if let Some(i) = current {
             selection.set_selected(i as u32);

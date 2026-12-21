@@ -1,7 +1,6 @@
 //! Presentation resources and shared native components. No player or library state.
 use adw::prelude::*;
-use gtk::{glib, pango};
-use sha2::{Digest, Sha256};
+use gtk::{gio, glib, pango};
 use std::{cell::RefCell, ffi::CString, path::PathBuf, sync::Once};
 
 #[link(name = "fontconfig")]
@@ -43,14 +42,15 @@ pub fn fonts() {
                     "SourceSans3-Bold",
                     include_bytes!("../assets/fonts/SourceSans3-Bold.otf").as_slice(),
                 ),
-                (
-                    "SourceSans3-It",
-                    include_bytes!("../assets/fonts/SourceSans3-It.otf").as_slice(),
-                ),
             ] {
-                let digest = format!("{:x}", Sha256::digest(bytes));
-                let path = root.join(format!("{name}-{}.otf", &digest[..16]));
-                if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+                let path = root.join(format!(
+                    "{name}-{}-{}.otf",
+                    env!("CARGO_PKG_VERSION"),
+                    bytes.len()
+                ));
+                let exists = std::fs::metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64);
+                if !exists {
                     let temp = root.join(format!("{name}-{}.tmp", std::process::id()));
                     std::fs::write(&temp, bytes)?;
                     std::fs::rename(&temp, &path)?;
@@ -247,4 +247,53 @@ pub fn fading_cover(picture: &gtk::Picture, edge: i32) -> gtk::Overlay {
         }
     });
     overlay
+}
+
+mod index_model {
+    use super::*;
+    use gtk::subclass::prelude::*;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    pub struct IndexModel {
+        pub len: Cell<u32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for IndexModel {
+        const NAME: &'static str = "FlackerIndexModel";
+        type Type = super::IndexModel;
+        type Interfaces = (gio::ListModel,);
+    }
+
+    impl ObjectImpl for IndexModel {}
+
+    impl ListModelImpl for IndexModel {
+        fn item_type(&self) -> glib::Type {
+            glib::BoxedAnyObject::static_type()
+        }
+        fn n_items(&self) -> u32 {
+            self.len.get()
+        }
+        fn item(&self, position: u32) -> Option<glib::Object> {
+            (position < self.len.get()).then(|| glib::BoxedAnyObject::new(position).upcast())
+        }
+    }
+}
+glib::wrapper! {
+    pub struct IndexModel(ObjectSubclass<index_model::IndexModel>)
+        @implements gio::ListModel;
+}
+impl IndexModel {
+    pub fn new(len: u32) -> Self {
+        use gtk::subclass::prelude::*;
+        let obj: Self = glib::Object::new();
+        obj.imp().len.set(len);
+        obj
+    }
+    pub fn set_len(&self, new_len: u32) {
+        use gtk::subclass::prelude::*;
+        let old = self.imp().len.replace(new_len);
+        self.items_changed(0, old, new_len);
+    }
 }

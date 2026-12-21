@@ -63,7 +63,8 @@ fn property(ui: &Ui, name: &str) -> glib::Variant {
         return metadata(ui);
     }
     let player = ui.player.borrow();
-    let (current, index, count, repeat, shuffle) = player.summary();
+    let (current, _, _, repeat, shuffle) = player.summary();
+    let (can_next, can_prev) = player.navigation_caps();
     match name {
         "Identity" => "FLACker".to_variant(),
         "DesktopEntry" => crate::APP_ID.to_variant(),
@@ -93,10 +94,10 @@ fn property(ui: &Ui, name: &str) -> glib::Variant {
         .to_variant(),
         "Shuffle" => shuffle.to_variant(),
         "Rate" | "MinimumRate" | "MaximumRate" => 1f64.to_variant(),
-        "Volume" => player.volume.to_variant(),
+        "Volume" => (if player.muted { 0. } else { player.volume }).to_variant(),
         "Position" => ((player.position() * 1e6) as i64).to_variant(),
-        "CanGoNext" => (index.is_some_and(|i| i + 1 < count) || repeat == Repeat::All).to_variant(),
-        "CanGoPrevious" => (index.is_some_and(|i| i > 0) || player.position() > 3.).to_variant(),
+        "CanGoNext" => can_next.to_variant(),
+        "CanGoPrevious" => can_prev.to_variant(),
         "CanPlay" | "CanPause" | "CanSeek" => current.is_some().to_variant(),
         _ => false.to_variant(),
     }
@@ -233,9 +234,10 @@ impl Service {
     pub fn update(&self, ui: &Ui) {
         let p = ui.player.borrow();
         let (current, index, count, repeat, shuffle) = p.summary();
-        // Index and queue length change CanGoNext/CanGoPrevious after queue edits.
+        let (can_next, can_prev) = p.navigation_caps();
+        // Index, queue revision and navigation caps keep MPRIS controls accurate after edits.
         let key = format!(
-            "{:?}|{:?}|{}|{}|{}|{:?}|{}|{}|{}",
+            "{:?}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
             current.map(|t| t.path),
             index,
             count,
@@ -244,6 +246,10 @@ impl Service {
             repeat,
             shuffle,
             p.volume,
+            p.muted,
+            can_next,
+            can_prev,
+            p.queue_revision(),
             ui.art.borrow().revision
         );
         drop(p);

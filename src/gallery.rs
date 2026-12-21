@@ -213,6 +213,9 @@ pub struct Gallery {
     generation: Cell<u64>,
     dimensions: Cell<(i32, i32)>,
     requests: RefCell<Option<mpsc::Sender<(u64, Source)>>>,
+    incoming: mpsc::Receiver<(u64, Result<Pixels, String>)>,
+    polling: Cell<bool>,
+    self_ref: RefCell<std::rc::Weak<Self>>,
     sender: Sender<Command>,
 }
 impl Gallery {
@@ -425,8 +428,12 @@ impl Gallery {
             generation: Cell::new(0),
             dimensions: Cell::new((0, 0)),
             requests: RefCell::new(Some(requests)),
+            incoming,
+            polling: Cell::new(false),
+            self_ref: RefCell::new(std::rc::Weak::new()),
             sender,
         });
+        gallery.self_ref.replace(Rc::downgrade(&gallery));
         let weak = Rc::downgrade(&gallery);
         gallery.thumb_list.connect_activate(move |_, i| {
             if let Some(g) = weak.upgrade() {
@@ -528,41 +535,6 @@ impl Gallery {
             }
             glib::Propagation::Proceed
         });
-        let weak = Rc::downgrade(&gallery);
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            let Some(g) = weak.upgrade().filter(|g| g.window.is_visible()) else {
-                return glib::ControlFlow::Break;
-            };
-            while let Ok((id, result)) = incoming.try_recv() {
-                if id != g.generation.get() {
-                    continue;
-                }
-                g.spinner.stop();
-                match result {
-                    Ok(pixels) => {
-                        let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
-                            &pixels.bytes,
-                            gdk_pixbuf::Colorspace::Rgb,
-                            pixels.alpha,
-                            8,
-                            pixels.width,
-                            pixels.height,
-                            pixels.stride,
-                        );
-                        g.dimensions.set((pixels.width, pixels.height));
-                        g.picture
-                            .set_paintable(Some(&gdk::Texture::for_pixbuf(&pixbuf)));
-                        g.stack.set_visible_child_name("image");
-                        g.set_zoom(1.);
-                    }
-                    Err(e) => {
-                        g.notice.set_text(&e);
-                        g.stack.set_visible_child_name("notice");
-                    }
-                }
-            }
-            glib::ControlFlow::Continue
-        });
         external.set_sensitive(!gallery.items.is_empty());
         if gallery.items.is_empty() {
             gallery
@@ -611,7 +583,54 @@ impl Gallery {
         self.generation.set(id);
         if let Some(requests) = self.requests.borrow().as_ref() {
             let _ = requests.send((id, item.source.clone()));
+            self.start_polling();
         }
+    }
+    fn start_polling(&self) {
+        if self.polling.replace(true) {
+            return;
+        }
+        let weak = self.self_ref.borrow().clone();
+        glib::timeout_add_local(Duration::from_millis(25), move || {
+            let Some(g) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if g.requests.borrow().is_none() {
+                g.polling.set(false);
+                return glib::ControlFlow::Break;
+            }
+            while let Ok((id, result)) = g.incoming.try_recv() {
+                if id != g.generation.get() {
+                    continue;
+                }
+                g.spinner.stop();
+                match result {
+                    Ok(pixels) => {
+                        let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+                            &pixels.bytes,
+                            gdk_pixbuf::Colorspace::Rgb,
+                            pixels.alpha,
+                            8,
+                            pixels.width,
+                            pixels.height,
+                            pixels.stride,
+                        );
+                        g.dimensions.set((pixels.width, pixels.height));
+                        g.picture
+                            .set_paintable(Some(&gdk::Texture::for_pixbuf(&pixbuf)));
+                        g.stack.set_visible_child_name("image");
+                        g.set_zoom(1.);
+                    }
+                    Err(e) => {
+                        g.notice.set_text(&e);
+                        g.stack.set_visible_child_name("notice");
+                    }
+                }
+                g.polling.set(false);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
     }
     pub fn step(&self, delta: isize) {
         self.show(self.selected.get().saturating_add_signed(delta));

@@ -1,9 +1,6 @@
 //! Optional listening tools, kept separate from the main navigation and audio engine.
 use super::*;
-use crate::{
-    collection::{Filter, year},
-    history::History,
-};
+use crate::{collection::Filter, history::History};
 
 pub(super) struct Focus {
     pub window: adw::Window,
@@ -16,8 +13,11 @@ pub(super) struct Focus {
     pub seeking: Rc<Cell<bool>>,
     pub touched: Rc<Cell<Option<Instant>>>,
     pub play: gtk::Button,
+    pub shuffle: gtk::Button,
+    pub repeat: gtk::Button,
     pub favorite: gtk::Button,
     pub serial: Cell<u64>,
+    pub lyrics_revision: Cell<u64>,
     pub words: gtk::TextView,
     pub queue: gtk::Box,
     pub queue_revision: Cell<u64>,
@@ -31,6 +31,9 @@ pub(super) struct Experience {
     pub focus: RefCell<Option<Focus>>,
     pub meter: RefCell<Option<gtk::DrawingArea>>,
     pub levels: Rc<Cell<[f32; 4]>>,
+    pub meter_running: Rc<Cell<bool>>,
+    pub meter_playing: Rc<Cell<bool>>,
+    pub meter_kick: RefCell<Option<Rc<dyn Fn()>>>,
     pub undo_toast: RefCell<Option<adw::Toast>>,
 }
 impl Default for Experience {
@@ -44,6 +47,9 @@ impl Default for Experience {
             focus: RefCell::new(None),
             meter: RefCell::new(None),
             levels: Rc::new(Cell::new([0.; 4])),
+            meter_running: Rc::new(Cell::new(false)),
+            meter_playing: Rc::new(Cell::new(false)),
+            meter_kick: RefCell::new(None),
             undo_toast: RefCell::new(None),
         }
     }
@@ -96,32 +102,10 @@ impl Ui {
         }
         body.set_width_request(300);
         let f = self.settings.borrow().experience.filter.clone();
-        let mut genres: Vec<_> = self
-            .tracks
-            .borrow()
-            .iter()
-            .flat_map(|t| t.genres.clone())
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        genres.sort_by_key(|s| s.to_lowercase());
-        // "Rock" and "rock" are one genre in the filter.
-        genres.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
-        genres.insert(0, String::new());
-        let mut years: Vec<_> = self
-            .tracks
-            .borrow()
-            .iter()
-            .flat_map(|t| {
-                [
-                    year(&t.date).to_string(),
-                    year(&t.original_date).to_string(),
-                ]
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        years.sort();
-        years.dedup();
-        years.insert(0, String::new());
+        let catalog = self.catalog.borrow();
+        let genres = catalog.genres.clone();
+        let years = catalog.years.clone();
+        drop(catalog);
         let make = |title: &str, values: &[String], selected: usize| {
             body.append(&label(title, "subtitle"));
             let list: Vec<_> = values.iter().map(String::as_str).collect();
@@ -222,8 +206,20 @@ impl Ui {
                 p.popdown();
             }
         });
-        if !f.genre.is_empty() || !f.year.is_empty() || f.quality != 0 || f.favorites {
+        if f.is_active() {
             button.add_css_class("active");
+            let summary = f.summary();
+            button.set_tooltip_text(Some(&format!("Active filters: {summary}")));
+            let clear_chip =
+                icon_button("edit-clear-symbolic", &format!("Clear filters ({summary})"));
+            clear_chip.add_css_class("flat");
+            clear_chip.add_css_class("filter-clear");
+            connect(
+                &clear_chip,
+                &self.sender,
+                Command::Collection(Filter::default()),
+            );
+            controls.append(&clear_chip);
         }
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -371,26 +367,26 @@ impl Ui {
             .transient_for(&self.window)
             .destroy_with_parent(true)
             .title("Edition details — FLACker")
-            .default_width(640)
-            .default_height(620)
+            .default_width(660)
+            .default_height(640)
             .build();
         presentation::theme(&win);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.add_css_class("main-surface");
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&label("Edition details", "brand")));
+        let copy = icon_button("edit-copy-symbolic", "Copy edition details to clipboard");
+        copy.set_sensitive(false);
+        header.pack_end(&copy);
         body.append(&header);
-        let text = gtk::TextView::new();
-        text.add_css_class("edition-text");
-        text.set_editable(false);
-        text.set_cursor_visible(false);
-        text.set_wrap_mode(gtk::WrapMode::WordChar);
-        text.set_left_margin(24);
-        text.set_right_margin(24);
-        text.set_top_margin(20);
-        text.set_bottom_margin(24);
-        text.buffer().set_text("Reading local metadata…");
-        body.append(&scrolled(&text));
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        container.add_css_class("edition-body");
+        let loading = label("Reading local metadata…", "subtitle");
+        container.append(&loading);
+        let clamp = adw::Clamp::new();
+        clamp.set_maximum_size(600);
+        clamp.set_child(Some(&container));
+        body.append(&scrolled(&clamp));
         win.set_content(Some(&body));
         let escape = gtk::ShortcutController::new();
         escape.add_shortcut(gtk::Shortcut::new(
@@ -400,28 +396,205 @@ impl Ui {
         win.add_controller(escape);
         EDITION.with(|e| e.replace(Some(win.downgrade())));
         win.present();
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let result=crate::flac::read(&track.path,false).map(|m| {
-                let get=|keys:&[&str]|keys.iter().find_map(|k|m.tags.get(*k)).map(|v|v.join("; ")).filter(|s|!s.trim().is_empty()).unwrap_or_else(||"Not provided".into());
-                let mut result=format!("{}\n{}\n\nOriginal year/date: {}\nThis edition's date: {}\nLabel: {}\nCatalog number: {}\nGenre: {}\nEdition ID: {}\n\nCredits\nComposer: {}\nPerformers: {}\nProducer: {}\nEngineer: {}\n\nFile\n{}\n{} · {}\nTrack ReplayGain: {}\nAlbum ReplayGain: {}\n\n",track.album,track.album_artist,get(&["ORIGINALDATE","ORIGINALYEAR"]),get(&["DATE"]),get(&["LABEL","ORGANIZATION","PUBLISHER"]),get(&["CATALOGNUMBER"]),get(&["GENRE"]),get(&["RELEASE_ID","MUSICBRAINZ_ALBUMID"]),get(&["COMPOSER"]),get(&["PERFORMER","ARTIST"]),get(&["PRODUCER"]),get(&["ENGINEER"]),track.path.display(),track.quality(),presentation::count(track.channels as usize, "channel", "channels"),get(&["REPLAYGAIN_TRACK_GAIN"]),get(&["REPLAYGAIN_ALBUM_GAIN"]));
-                result.push_str("Other local tags\n");let mut tags:Vec<_>=m.tags.into_iter().collect();tags.sort_by(|a,b|a.0.cmp(&b.0));
-                for (key,values) in tags {if result.len()>128*1024 {result.push_str("\nDisplay limited to 128 KiB.");break;}result.push_str(&format!("{key}: {}\n",values.join("; ").chars().take(4096).collect::<String>()));}
-                result
-            }).unwrap_or_else(|e|format!("Could not read the edition details: {e}"));
-            let _ = tx.send(result);
-        });
         let w = win.downgrade();
-        glib::timeout_add_local(Duration::from_millis(100), move || {
-            if w.upgrade().is_none_or(|w| !w.is_visible()) {
-                return glib::ControlFlow::Break;
+        let copy_btn = copy.downgrade();
+        let container_ref = container.downgrade();
+        glib::spawn_future_local(async move {
+            let track_bg = track.clone();
+            let loaded = gio::spawn_blocking(move || crate::flac::read(&track_bg.path, false))
+                .await
+                .ok();
+            let (Some(win), Some(container), Some(copy_btn)) =
+                (w.upgrade(), container_ref.upgrade(), copy_btn.upgrade())
+            else {
+                return;
+            };
+            while let Some(c) = container.first_child() {
+                container.remove(&c);
             }
-            if let Ok(result) = rx.try_recv() {
-                text.buffer().set_text(&result);
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
+            let Some(Ok(meta)) = loaded else {
+                let err = loaded
+                    .and_then(Result::err)
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "worker stopped".into());
+                container.append(&label(
+                    &format!("Could not read the edition details: {err}"),
+                    "subtitle",
+                ));
+                return;
+            };
+            let tags = meta.tags;
+            let get = |keys: &[&str]| -> Option<String> {
+                keys.iter()
+                    .find_map(|k| tags.get(*k))
+                    .map(|v| v.join("; "))
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let mut summary = String::new();
+            let add_header = |text: &str, class: &str| {
+                let l = presentation::title(text, class);
+                l.set_selectable(true);
+                l
+            };
+            container.append(&add_header(&track.album, "edition-album"));
+            container.append(&add_header(&track.album_artist, "subtitle"));
+            let quality_pill = label(
+                &format!(
+                    "{}  ·  {}",
+                    track.quality(),
+                    presentation::count(track.channels as usize, "channel", "channels")
+                ),
+                "pill",
+            );
+            quality_pill.set_selectable(true);
+            container.append(&quality_pill);
+            summary.push_str(&format!("{}\n{}\n\n", track.album, track.album_artist));
+
+            let mut add_section = |title: &str, rows: Vec<(&str, String)>| {
+                if rows.is_empty() {
+                    return;
+                }
+                let heading = label(title, "edition-heading");
+                container.append(&heading);
+                let grid = gtk::Grid::new();
+                grid.set_column_spacing(18);
+                grid.set_row_spacing(6);
+                summary.push_str(&format!("{title}\n"));
+                for (i, (k, v)) in rows.into_iter().enumerate() {
+                    let key_lbl = label(k, "edition-key");
+                    key_lbl.set_valign(gtk::Align::Start);
+                    let val_lbl = label(&v, "edition-val");
+                    val_lbl.set_wrap(true);
+                    val_lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    val_lbl.set_hexpand(true);
+                    val_lbl.set_selectable(true);
+                    grid.attach(&key_lbl, 0, i as i32, 1, 1);
+                    grid.attach(&val_lbl, 1, i as i32, 1, 1);
+                    summary.push_str(&format!("{k}: {v}\n"));
+                }
+                summary.push('\n');
+                container.append(&grid);
+            };
+
+            let mut edition_rows = Vec::new();
+            for (name, keys) in [
+                ("Original date", &["ORIGINALDATE", "ORIGINALYEAR"][..]),
+                ("Edition date", &["DATE"][..]),
+                ("Label", &["LABEL", "ORGANIZATION", "PUBLISHER"][..]),
+                ("Catalog number", &["CATALOGNUMBER"][..]),
+                ("Genre", &["GENRE"][..]),
+                ("Edition ID", &["RELEASE_ID", "MUSICBRAINZ_ALBUMID"][..]),
+            ] {
+                if let Some(v) = get(keys) {
+                    edition_rows.push((name, v));
+                }
             }
+            add_section("Edition", edition_rows);
+
+            let mut credit_rows = Vec::new();
+            for (name, keys) in [
+                ("Composer", &["COMPOSER"][..]),
+                ("Conductor", &["CONDUCTOR"][..]),
+                ("Performers", &["PERFORMER", "ARTIST"][..]),
+                ("Lyricist", &["LYRICIST"][..]),
+                ("Producer", &["PRODUCER"][..]),
+                ("Engineer", &["ENGINEER"][..]),
+                ("Mixer", &["MIXER"][..]),
+                ("Mastering", &["MASTERING"][..]),
+            ] {
+                if let Some(v) = get(keys) {
+                    credit_rows.push((name, v));
+                }
+            }
+            add_section("Credits", credit_rows);
+
+            let file_name = track
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let folder = track
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let mut file_rows = vec![
+                ("File", file_name),
+                ("Folder", folder),
+                (
+                    "Audio",
+                    format!(
+                        "{} · {}",
+                        track.quality(),
+                        presentation::count(track.channels as usize, "channel", "channels")
+                    ),
+                ),
+                (
+                    "Size",
+                    format!("{:.2} MiB", track.size as f64 / (1024. * 1024.)),
+                ),
+            ];
+            if let Some(v) = get(&["REPLAYGAIN_TRACK_GAIN"]) {
+                file_rows.push(("Track gain", v));
+            }
+            if let Some(v) = get(&["REPLAYGAIN_ALBUM_GAIN"]) {
+                file_rows.push(("Album gain", v));
+            }
+            add_section("Audio & File", file_rows);
+
+            let mut all_tags: Vec<_> = tags.into_iter().collect();
+            all_tags.sort_by(|a, b| a.0.cmp(&b.0));
+            if !all_tags.is_empty() {
+                container.append(&label("All File Tags", "edition-heading"));
+                let grid = gtk::Grid::new();
+                grid.set_column_spacing(18);
+                grid.set_row_spacing(4);
+                let mut total_bytes = 0usize;
+                summary.push_str("All File Tags\n");
+                for (row_idx, (k, values)) in all_tags.into_iter().enumerate() {
+                    if total_bytes > 128 * 1024 {
+                        grid.attach(
+                            &label("Display limited to 128 KiB.", "subtitle"),
+                            0,
+                            row_idx as i32,
+                            2,
+                            1,
+                        );
+                        break;
+                    }
+                    let joined: String = values.join("; ").chars().take(4096).collect();
+                    total_bytes += k.len() + joined.len() + 4;
+                    let key_lbl = label(&k, "edition-key");
+                    key_lbl.set_valign(gtk::Align::Start);
+                    let val_lbl = label(&joined, "edition-val");
+                    val_lbl.set_wrap(true);
+                    val_lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                    val_lbl.set_hexpand(true);
+                    val_lbl.set_selectable(true);
+                    grid.attach(&key_lbl, 0, row_idx as i32, 1, 1);
+                    grid.attach(&val_lbl, 1, row_idx as i32, 1, 1);
+                    summary.push_str(&format!("{k}: {joined}\n"));
+                }
+                container.append(&grid);
+            }
+
+            let clipboard_text = Rc::new(summary);
+            let win_weak = win.downgrade();
+            copy_btn.set_sensitive(true);
+            copy_btn.connect_clicked(move |b| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.clipboard().set_text(&clipboard_text);
+                    b.set_icon_name("object-select-symbolic");
+                    b.set_tooltip_text(Some("Copied"));
+                    let bw = b.downgrade();
+                    glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+                        if let Some(b) = bw.upgrade() {
+                            b.set_icon_name("edit-copy-symbolic");
+                            b.set_tooltip_text(Some("Copy edition details to clipboard"));
+                        }
+                    });
+                }
+            });
         });
     }
     pub(super) fn open_focus(&self) {
@@ -490,6 +663,11 @@ impl Ui {
         info.append(&timeline);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         transport.add_css_class("transport");
+        let shuffle = icon_button("media-playlist-shuffle-symbolic", "Shuffle");
+        let s_sh = self.sender.clone();
+        shuffle.connect_clicked(move |b| {
+            let _ = s_sh.send(Command::Shuffle(!b.has_css_class("active")));
+        });
         let prev = icon_button("media-skip-backward-symbolic", "Previous track");
         connect(&prev, &self.sender, Command::Previous);
         let play = icon_button("media-playback-start-symbolic", "Play or pause");
@@ -497,11 +675,28 @@ impl Ui {
         connect(&play, &self.sender, Command::Toggle);
         let next = icon_button("media-skip-forward-symbolic", "Next track");
         connect(&next, &self.sender, Command::Next);
+        let repeat = icon_button("media-playlist-repeat-symbolic", "Repeat: off");
+        let s_rp = self.sender.clone();
+        let weak_win = win.downgrade();
+        repeat.connect_clicked(move |_| {
+            if weak_win.upgrade().is_some() {
+                if let Some(ui) = CURRENT.with(|c| c.borrow().upgrade()) {
+                    let next_mode = match ui.player.borrow().queue().repeat {
+                        Repeat::Off => Repeat::All,
+                        Repeat::All => Repeat::One,
+                        Repeat::One => Repeat::Off,
+                    };
+                    let _ = s_rp.send(Command::Repeat(next_mode));
+                }
+            }
+        });
         let favorite = icon_button("non-starred-symbolic", "Favorite the current track");
         connect(&favorite, &self.sender, Command::Favorite);
+        transport.append(&shuffle);
         transport.append(&prev);
         transport.append(&play);
         transport.append(&next);
+        transport.append(&repeat);
         transport.append(&favorite);
         info.append(&transport);
         core.append(&info);
@@ -526,7 +721,13 @@ impl Ui {
         reader.set_left_margin(24);
         reader.set_right_margin(24);
         let stack = gtk::Stack::new();
-        let scroll = scrolled(&reader);
+        let lyrics_clamp = adw::Clamp::new();
+        lyrics_clamp.set_maximum_size(
+            (self.settings.borrow().experience.lyrics_width.clamp(40, 80) * 10) as i32,
+        );
+        lyrics_clamp.set_tightening_threshold(380);
+        lyrics_clamp.set_child(Some(&reader));
+        let scroll = scrolled(&lyrics_clamp);
         scroll.set_min_content_height(180);
         stack.add_titled(&scroll, Some("lyrics"), "Lyrics");
         let queue = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -587,8 +788,11 @@ impl Ui {
             seeking,
             touched,
             play,
+            shuffle,
+            repeat,
             favorite,
             serial: Cell::new(u64::MAX),
+            lyrics_revision: Cell::new(u64::MAX),
             words: reader,
             queue,
             queue_revision: Cell::new(u64::MAX),
@@ -600,34 +804,60 @@ impl Ui {
         area.set_content_height(68);
         area.set_hexpand(true);
         area.set_tooltip_text(Some(
-            "PCM peak and RMS at the app output, sampled periodically before the audio server",
+            "PCM peak and RMS at the app output with peak-hold, before the audio server",
         ));
         area.update_property(&[gtk::accessible::Property::Label(
             "Stereo peak and RMS meter",
         )]);
-        let levels = self.experience.levels.clone();
+        let smooth = Rc::new(Cell::new([0f32; 4]));
+        let peak_hold = Rc::new(Cell::new(([0f32; 2], [Instant::now(); 2])));
+        let s_draw = smooth.clone();
+        let h_draw = peak_hold.clone();
         area.set_draw_func(move |_, cr, width, _| {
-            let values = levels.get();
+            let values = s_draw.get();
+            let (holds, _) = h_draw.get();
+            let dark = adw::StyleManager::default().is_dark();
             for c in 0..2 {
                 let y = 10. + c as f64 * 28.;
-                cr.set_source_rgb(0.5, 0.65, 0.66);
-                cr.move_to(2., y + 12.);
+                if dark {
+                    cr.set_source_rgba(0.68, 0.74, 0.75, 0.9);
+                } else {
+                    cr.set_source_rgba(0.28, 0.36, 0.39, 0.9);
+                }
+                cr.select_font_face(
+                    "Source Sans 3",
+                    gtk::cairo::FontSlant::Normal,
+                    gtk::cairo::FontWeight::Bold,
+                );
+                cr.set_font_size(12.0);
+                cr.move_to(2., y + 11.5);
                 let _ = cr.show_text(if c == 0 { "L" } else { "R" });
                 let span = (width - 40).max(20) as f64;
+                let rms_db = 20. * (values[c + 2] as f64).max(0.000001).log10();
+                let peak_db = 20. * (values[c] as f64).max(0.000001).log10();
+                let hold_db = 20. * (holds[c] as f64).max(0.000001).log10();
                 for segment in 0..32 {
                     let threshold = -60. + segment as f64 * 60. / 32.;
-                    let rms = 20. * (values[c + 2] as f64).max(0.000001).log10();
-                    let peak = 20. * (values[c] as f64).max(0.000001).log10();
-                    let on = rms >= threshold;
-                    let marker = peak >= threshold && peak < threshold + 60. / 32.;
-                    if on || marker {
+                    let on = rms_db >= threshold;
+                    let peak_hit = peak_db >= threshold && peak_db < threshold + 60. / 32.;
+                    let hold_hit =
+                        hold_db >= threshold && hold_db < threshold + 60. / 32. && holds[c] > 0.001;
+                    if on || peak_hit || hold_hit {
                         if segment > 28 {
-                            cr.set_source_rgb(0.87, 0.59, 0.30);
-                        } else {
+                            if dark {
+                                cr.set_source_rgb(0.90, 0.62, 0.36);
+                            } else {
+                                cr.set_source_rgb(0.72, 0.32, 0.14);
+                            }
+                        } else if dark {
                             cr.set_source_rgb(0.45, 0.77, 0.78);
+                        } else {
+                            cr.set_source_rgb(0.18, 0.48, 0.54);
                         }
+                    } else if dark {
+                        cr.set_source_rgba(0.68, 0.74, 0.75, 0.14);
                     } else {
-                        cr.set_source_rgba(0.5, 0.65, 0.66, 0.15);
+                        cr.set_source_rgba(0.28, 0.36, 0.39, 0.16);
                     }
                     cr.rectangle(
                         24. + segment as f64 * span / 32.,
@@ -639,6 +869,100 @@ impl Ui {
                 }
             }
         });
+        let raw_levels = self.experience.levels.clone();
+        let running = self.experience.meter_running.clone();
+        let playing = self.experience.meter_playing.clone();
+        running.set(false);
+        // Ballistic updater runs only while mapped and playing (or decaying back to zero).
+        area.set_property("can-target", false);
+        let start_ballistics = {
+            let area_weak = area.downgrade();
+            let smooth = smooth.clone();
+            let peak_hold = peak_hold.clone();
+            let raw_levels = raw_levels.clone();
+            let running = running.clone();
+            let playing = playing.clone();
+            move || {
+                if running.replace(true) {
+                    return;
+                }
+                let Some(area) = area_weak.upgrade() else {
+                    running.set(false);
+                    return;
+                };
+                let last = Cell::new(Instant::now());
+                let smooth = smooth.clone();
+                let peak_hold = peak_hold.clone();
+                let raw_levels = raw_levels.clone();
+                let running = running.clone();
+                let playing = playing.clone();
+                area.add_tick_callback(move |w, _| {
+                    if !w.is_mapped() {
+                        running.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    let now = Instant::now();
+                    let dt = now
+                        .duration_since(last.replace(now))
+                        .as_secs_f32()
+                        .clamp(0.001, 0.1);
+                    let target = if playing.get() {
+                        raw_levels.get()
+                    } else {
+                        [0.; 4]
+                    };
+                    let mut cur = smooth.get();
+                    let decay = (-dt * 8.0).exp();
+                    let mut any = false;
+                    for i in 0..4 {
+                        cur[i] = if target[i] >= cur[i] {
+                            target[i]
+                        } else {
+                            cur[i] * decay
+                        };
+                        if cur[i] < 0.0005 {
+                            cur[i] = 0.;
+                        } else {
+                            any = true;
+                        }
+                    }
+                    let (mut holds, mut hold_at) = peak_hold.get();
+                    for c in 0..2 {
+                        if cur[c] >= holds[c] {
+                            holds[c] = cur[c];
+                            hold_at[c] = now;
+                        } else if now.duration_since(hold_at[c]) > Duration::from_millis(600) {
+                            holds[c] *= (-dt * 6.0).exp();
+                            if holds[c] < 0.0005 {
+                                holds[c] = 0.;
+                            } else {
+                                any = true;
+                            }
+                        } else if holds[c] > 0. {
+                            any = true;
+                        }
+                    }
+                    smooth.set(cur);
+                    peak_hold.set((holds, hold_at));
+                    w.queue_draw();
+                    if playing.get() || any {
+                        glib::ControlFlow::Continue
+                    } else {
+                        running.set(false);
+                        glib::ControlFlow::Break
+                    }
+                });
+            }
+        };
+        let kick: Rc<dyn Fn()> = Rc::new(start_ballistics);
+        let kick_map = kick.clone();
+        let playing_map = playing.clone();
+        area.connect_map(move |_| {
+            if playing_map.get() {
+                kick_map();
+            }
+        });
+        self.experience.meter_kick.replace(Some(kick));
         area
     }
     pub(super) fn experience_tick(&self) {
@@ -675,21 +999,50 @@ impl Ui {
             .is_some_and(|w| w.is_mapped());
         let meter = self.settings.borrow().experience.meter && visible && p.playing;
         p.meter.enabled.store(meter, Ordering::Relaxed);
+        self.experience.meter_playing.set(meter);
         let levels = if meter { p.meter.values() } else { [0.; 4] };
-        if levels != self.experience.levels.replace(levels) {
-            if let Some(w) = self.experience.meter.borrow().as_ref() {
-                w.queue_draw();
+        self.experience.levels.set(levels);
+        if meter {
+            if let Some(kick) = self.experience.meter_kick.borrow().as_ref() {
+                kick();
             }
         }
         if let Some(m) = self.experience.focus.borrow().as_ref() {
             if m.window.is_visible() {
-                // The queue list follows the current track and any change to the queue itself.
-                let revision = serial.wrapping_mul(1_000_003) ^ p.queue_len() as u64;
+                // Follow any queue mutation (reorder, play next, append, remove, track change).
+                let revision = p.queue_revision();
                 if m.queue_revision.replace(revision) != revision {
                     while let Some(c) = m.queue.first_child() {
                         m.queue.remove(&c);
                     }
                     m.queue.append(&self.queue_list(p.queue()));
+                }
+                let (_, _, _, repeat, shuffle) = p.summary();
+                if shuffle {
+                    m.shuffle.add_css_class("active");
+                } else {
+                    m.shuffle.remove_css_class("active");
+                }
+                if repeat != Repeat::Off {
+                    m.repeat.add_css_class("active");
+                } else {
+                    m.repeat.remove_css_class("active");
+                }
+                set_icon(
+                    &m.repeat,
+                    if repeat == Repeat::One {
+                        "media-playlist-repeat-song-symbolic"
+                    } else {
+                        "media-playlist-repeat-symbolic"
+                    },
+                );
+                let repeat_tip = match repeat {
+                    Repeat::Off => "Repeat: off",
+                    Repeat::All => "Repeat: whole queue",
+                    Repeat::One => "Repeat: this track",
+                };
+                if m.repeat.tooltip_text().as_deref() != Some(repeat_tip) {
+                    m.repeat.set_tooltip_text(Some(repeat_tip));
                 }
                 let t = p.current();
                 let changed = serial.wrapping_add(t.as_ref().map_or(0, |t| t.modified));
@@ -703,22 +1056,28 @@ impl Ui {
                             self.settings.borrow().prefer_embedded,
                             680,
                         );
+                    } else {
+                        m.title.set_text("Nothing playing");
+                        m.detail.set_text("Choose an album from the collection");
+                        // No stale cover or lyrics from the last track.
+                        m.picture.set_paintable(gtk::gdk::Paintable::NONE);
+                        m.words.buffer().set_text("");
+                    }
+                }
+                let lrev = self.lyrics_revision.get();
+                if m.lyrics_revision.replace(lrev) != lrev {
+                    if t.is_some() {
                         let text = self.lyrics.borrow();
                         m.words.buffer().set_text(if text.text.is_empty() {
                             "No local lyrics for this track."
                         } else {
                             &text.text
                         });
-                        // Same lyrics size as the reader in the main window.
                         lyrics_size(
                             &m.words,
                             self.settings.borrow().experience.lyrics_size.clamp(14, 30),
                         );
                     } else {
-                        m.title.set_text("Nothing playing");
-                        m.detail.set_text("Choose an album from the collection");
-                        // No stale cover or lyrics from the last track.
-                        m.picture.set_paintable(gtk::gdk::Paintable::NONE);
                         m.words.buffer().set_text("");
                     }
                 }
@@ -845,17 +1204,14 @@ impl Ui {
         page.add(&audio);
         let saved = p.output.clone();
         drop(settings);
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::player::outputs());
-        });
         let d = devices.downgrade();
         let sender = self.sender.clone();
-        glib::timeout_add_local(Duration::from_millis(100), move || {
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(crate::player::outputs).await;
             let Some(d) = d.upgrade() else {
-                return glib::ControlFlow::Break;
+                return;
             };
-            match rx.try_recv() {
+            match result {
                 Ok(mut devices) => {
                     if !saved.is_empty() && !devices.iter().any(|(id, _)| *id == saved) {
                         devices.push((saved.clone(), "Saved output unavailable".into()));
@@ -872,13 +1228,10 @@ impl Ui {
                             let _ = s.send(Command::Preference("output".into(), id.clone()));
                         }
                     });
-                    glib::ControlFlow::Break
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(_) => {
                     d.set_model(Some(&gtk::StringList::new(&["Could not list the outputs"])));
-                    glib::ControlFlow::Break
                 }
-                Err(_) => glib::ControlFlow::Continue,
             }
         });
     }

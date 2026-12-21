@@ -50,7 +50,8 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .scene-content .action-flow button:hover { background:rgba(255,255,255,0.15); }
 .scene-content .action-flow button.suggested-action { background:#edf3f4; color:#112127; }
 .album-grid { padding:6px 16px 12px; background:transparent; }
-.album-grid > child { padding:4px 6px; border-radius:14px; }
+.album-grid > child { padding:4px 6px; border-radius:14px; transition:background-color 140ms ease-out; }
+.album-grid > child:hover { background:var(--as-hover); }
 .album-grid > child:focus-visible { outline:2px solid var(--accent-color); outline-offset:-2px; }
 .album-tile { padding:4px 6px 8px; background:transparent; }
 .album-cover { background:transparent; }
@@ -63,7 +64,7 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .album-object { padding:6px 10px 14px; }
 .album-headline { font-family:'League Gothic',sans-serif; font-size:2.9em; font-weight:400; letter-spacing:0; }
 .album-artist-name { font-size:1.25em; color:#c5d4d7; }
-.repertoire { background:rgba(9,20,24,0.70); padding:22px 18px; border-radius:18px; }
+.repertoire { background:rgba(9,20,24,0.70); border:1px solid rgba(255,255,255,0.08); padding:22px 18px; border-radius:18px; }
 .section-title { font-family:'League Gothic',sans-serif; font-size:1.7em; font-weight:400; letter-spacing:0; }
 .artist-grid { padding:6px 16px 16px; background:transparent; }
 .artist-grid > child { padding:4px; border-radius:16px; }
@@ -90,8 +91,9 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .fact-name { color:var(--as-muted); font-size:0.92em; min-width:7.5em; }
 .fact-value { font-variant-numeric:lining-nums tabular-nums; }
 .time-toggle { padding:0; min-height:0; min-width:0; border-radius:8px; }
-.deck { background:var(--as-dock); border-radius:19px; padding:4px 14px 2px; box-shadow:0 12px 28px rgba(0,0,0,0.26); border:none; }
-.now-link { padding:0; border-radius:12px; }
+.deck { background:var(--as-dock); border-radius:19px; padding:4px 14px 2px; box-shadow:0 12px 28px rgba(0,0,0,0.26); border:1px solid alpha(var(--as-line),0.35); }
+.now-link { padding:0; border-radius:12px; transition:background-color 120ms ease-out; }
+.now-link:hover { background:var(--as-hover); }
 .display { background:transparent; }
 .display-title { font-size:1.08em; font-weight:600; }
 .display-artist { font-size:0.94em; color:var(--as-muted); }
@@ -110,7 +112,7 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .listening-stage { margin:4px 28px 10px; }
 .listening { margin:32px 38px; }
 .listening-title { font-family:'League Gothic',sans-serif; font-size:2.8em; font-weight:400; letter-spacing:0; }
-.listening-panel { background:rgba(8,20,23,0.70); border-radius:18px; padding:22px; }
+.listening-panel { background:rgba(8,20,23,0.70); border:1px solid rgba(255,255,255,0.08); border-radius:18px; padding:22px; }
 .listening-panel stackswitcher button { border-radius:22px; padding:9px 18px; background:transparent; color:#bfd0d5; }
 .listening-panel stackswitcher button:checked { background:#eff5f5; color:#112127; }
 .lyrics-text { font-family:'Source Sans 3',sans-serif; font-size:1.3em; line-height:1.65; background:transparent; color:var(--window-fg-color); }
@@ -170,3 +172,11 @@ window.flacker > contents,.flacker .main-surface { background:var(--window-bg-co
 .compact .collection-stage { margin:2px 14px 0; }
 .compact .collection-feature { padding:8px 12px; }
 .compact .feature-title { font-size:1.8em; }
+.mute-button { min-width:24px; min-height:24px; padding:2px; border-radius:50%; color:var(--as-muted); background:transparent; box-shadow:none; border:0; }
+.mute-button:hover { color:var(--window-fg-color); background:var(--as-hover); }
+.filter-clear { border-radius:22px; padding:6px 10px; color:var(--as-muted); }
+.edition-body { padding:20px 24px 28px; }
+.edition-album { font-family:'League Gothic',sans-serif; font-size:2.3em; font-weight:400; letter-spacing:0; }
+.edition-heading { font-family:'League Gothic',sans-serif; font-size:1.5em; font-weight:400; letter-spacing:0; }
+.edition-key { color:var(--as-muted); font-size:0.9em; min-width:8.5em; }
+.edition-val { font-variant-numeric:lining-nums tabular-nums; }

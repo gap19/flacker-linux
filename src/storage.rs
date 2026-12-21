@@ -121,6 +121,86 @@ pub fn atomic_write(path: &Path, body: &[u8]) -> io::Result<()> {
     }
     result
 }
+/// Single background writer that coalesces pending atomic writes per path so periodic
+/// checkpoints never stall the interface thread on `fsync`.
+struct WriterState {
+    pending: std::collections::HashMap<PathBuf, Vec<u8>>,
+    settings_bytes: Option<Vec<u8>>,
+    flush_waiters: Vec<std::sync::mpsc::SyncSender<()>>,
+}
+type WriterHandle = std::sync::Arc<(std::sync::Mutex<WriterState>, std::sync::Condvar)>;
+fn writer() -> &'static WriterHandle {
+    static WRITER: std::sync::OnceLock<WriterHandle> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let handle = std::sync::Arc::new((
+            std::sync::Mutex::new(WriterState {
+                pending: std::collections::HashMap::new(),
+                settings_bytes: None,
+                flush_waiters: Vec::new(),
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker = handle.clone();
+        std::thread::Builder::new()
+            .name("flacker-save".into())
+            .spawn(move || {
+                let (mutex, cvar) = &*worker;
+                loop {
+                    let (jobs, settings_job, waiters) = {
+                        let mut guard = mutex.lock().unwrap();
+                        while guard.pending.is_empty()
+                            && guard.settings_bytes.is_none()
+                            && guard.flush_waiters.is_empty()
+                        {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        (
+                            std::mem::take(&mut guard.pending),
+                            guard.settings_bytes.take(),
+                            std::mem::take(&mut guard.flush_waiters),
+                        )
+                    };
+                    for (path, bytes) in jobs {
+                        if let Err(e) = atomic_write(&path, &bytes) {
+                            eprintln!("Could not save {}: {e}", path.display());
+                        }
+                    }
+                    if let Some(bytes) = settings_job {
+                        if LAST_SAVED.lock().unwrap().as_deref() != Some(bytes.as_slice()) {
+                            match atomic_write(&data_dir().join("settings.json"), &bytes) {
+                                Ok(()) => *LAST_SAVED.lock().unwrap() = Some(bytes),
+                                Err(e) => eprintln!("Could not save preferences: {e}"),
+                            }
+                        }
+                    }
+                    for w in waiters {
+                        let _ = w.send(());
+                    }
+                }
+            })
+            .ok();
+        handle
+    })
+}
+pub fn atomic_write_async(path: PathBuf, body: Vec<u8>) {
+    let (mutex, cvar) = &**writer();
+    let mut guard = mutex.lock().unwrap();
+    guard.pending.insert(path, body);
+    cvar.notify_one();
+}
+pub fn flush_async() {
+    let (mutex, cvar) = &**writer();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let mut guard = mutex.lock().unwrap();
+        if guard.pending.is_empty() && guard.settings_bytes.is_none() {
+            // Still wait if a job is currently executing on the worker thread.
+        }
+        guard.flush_waiters.push(tx);
+        cvar.notify_one();
+    }
+    let _ = rx.recv();
+}
 /// The bytes last written (or read) for settings.json, so unchanged settings are not rewritten.
 static LAST_SAVED: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 /// Set when settings.json exists but could not be read: saving defaults over it would erase
@@ -159,6 +239,7 @@ impl Settings {
                 "settings.json could not be read at start; not overwriting it",
             ));
         }
+        flush_async();
         let bytes = serde_json::to_vec(self)?;
         let mut last = LAST_SAVED.lock().unwrap();
         if last.as_deref() == Some(bytes.as_slice()) {
@@ -167,6 +248,22 @@ impl Settings {
         atomic_write(&data_dir().join("settings.json"), &bytes)?;
         *last = Some(bytes);
         Ok(())
+    }
+    /// Coalesced background write so periodic checkpoints never stall the interface on `fsync`.
+    pub fn save_async(&self) {
+        if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(self) else {
+            return;
+        };
+        if LAST_SAVED.lock().unwrap().as_deref() == Some(bytes.as_slice()) {
+            return;
+        }
+        let (mutex, cvar) = &**writer();
+        let mut guard = mutex.lock().unwrap();
+        guard.settings_bytes = Some(bytes);
+        cvar.notify_one();
     }
 }
 #[cfg(test)]

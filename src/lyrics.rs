@@ -7,9 +7,23 @@ const MAX_TEXT: u64 = 2 * 1024 * 1024;
 #[derive(Clone, Debug, Default)]
 pub struct Lyrics {
     pub text: String,
+    #[cfg(test)]
     pub lines: Vec<(f64, String)>,
     pub source: String,
+    #[cfg(test)]
     pub warning: Option<String>,
+}
+impl Lyrics {
+    fn static_text(text: String, source: String) -> Self {
+        Self {
+            text,
+            source,
+            #[cfg(test)]
+            lines: Vec::new(),
+            #[cfg(test)]
+            warning: None,
+        }
+    }
 }
 fn instrumental(text: &str) -> bool {
     matches!(
@@ -17,6 +31,7 @@ fn instrumental(text: &str) -> bool {
         "[instrumental]" | "instrumental" | "(instrumental)" | "[instrumental track]"
     )
 }
+#[cfg(test)]
 pub fn parse_lrc(text: &str, duration: f64) -> Lyrics {
     let mut out = Lyrics::default();
     let mut plain = Vec::new();
@@ -220,7 +235,43 @@ fn subtitle_text(text: &str) -> String {
     }
     paragraphs.join("\n\n")
 }
-fn plain_text(text: &str, duration: f64) -> String {
+fn plain_lrc(text: &str) -> String {
+    let mut plain = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim().trim_start_matches('\u{feff}');
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let token = &rest[1..end];
+            let is_time = token
+                .split_once(':')
+                .is_some_and(|(m, _)| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+            let is_metadata = token.split_once(':').is_some_and(|(key, _)| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "ar" | "al" | "ti" | "au" | "by" | "re" | "ve" | "length" | "offset"
+                )
+            });
+            if !is_time && !is_metadata {
+                break;
+            }
+            rest = rest[end + 1..].trim();
+        }
+        if !rest.is_empty() {
+            plain.push(strip_cue_markup(rest));
+        } else if line.trim().is_empty() {
+            plain.push(String::new());
+        }
+    }
+    let out = plain.join("\n").trim().to_string();
+    if instrumental(&out) {
+        String::new()
+    } else {
+        out
+    }
+}
+fn plain_text(text: &str) -> String {
     let text = text
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -228,7 +279,7 @@ fn plain_text(text: &str, duration: f64) -> String {
     if text.lines().any(cue_timing) {
         subtitle_text(&text)
     } else if text.lines().any(|l| l.trim_start().starts_with('[')) {
-        parse_lrc(&text, duration).text
+        plain_lrc(&text)
     } else {
         text.trim().to_string()
     }
@@ -279,24 +330,25 @@ fn candidates(path: &Path) -> Vec<PathBuf> {
     choices.into_iter().map(|(_, _, p)| p).collect()
 }
 pub fn load(path: &Path, duration: f64) -> Lyrics {
+    load_track(path, duration, true)
+}
+pub fn load_track(path: &Path, _duration: f64, has_embedded: bool) -> Lyrics {
     let mut marker = None;
-    if let Ok(text) = crate::flac::read_lyrics(path) {
-        let text = plain_text(&text, duration);
-        if instrumental(&text) {
-            marker = Some("Marked instrumental in the local file".to_string());
-        } else if !text.trim().is_empty() {
-            return Lyrics {
-                text,
-                source: "Lyrics embedded in the FLAC".into(),
-                ..Default::default()
-            };
+    if has_embedded {
+        if let Ok(text) = crate::flac::read_lyrics(path) {
+            let text = plain_text(&text);
+            if instrumental(&text) {
+                marker = Some("Marked instrumental in the local file".to_string());
+            } else if !text.trim().is_empty() {
+                return Lyrics::static_text(text, "Lyrics embedded in the FLAC".into());
+            }
         }
     }
     for p in candidates(path) {
         let Some(text) = read_text(&p) else {
             continue;
         };
-        let text = plain_text(&text, duration);
+        let text = plain_text(&text);
         if instrumental(&text) {
             marker = Some("Marked instrumental in the local file".to_string());
             continue;
@@ -304,11 +356,10 @@ pub fn load(path: &Path, duration: f64) -> Lyrics {
         if text.trim().is_empty() {
             continue;
         }
-        return Lyrics {
+        return Lyrics::static_text(
             text,
-            source: p.file_name().unwrap_or_default().to_string_lossy().into(),
-            ..Default::default()
-        };
+            p.file_name().unwrap_or_default().to_string_lossy().into(),
+        );
     }
     Lyrics {
         source: marker.unwrap_or_else(|| "No local lyrics for this track".into()),
@@ -318,9 +369,9 @@ pub fn load(path: &Path, duration: f64) -> Lyrics {
 
 /// Bounded worker. A slow disk cannot block transport buttons or publish old lyrics.
 pub struct Loader {
-    requests: std::sync::mpsc::SyncSender<(u64, PathBuf, f64)>,
+    requests: std::sync::mpsc::SyncSender<(u64, PathBuf, f64, bool)>,
     results: std::sync::mpsc::Receiver<(u64, Lyrics)>,
-    pending: Option<(u64, PathBuf, f64)>,
+    pending: Option<(u64, PathBuf, f64, bool)>,
     generation: u64,
     key: Option<(PathBuf, u64)>,
     /// A request whose result has not arrived yet.
@@ -328,17 +379,18 @@ pub struct Loader {
 }
 impl Default for Loader {
     fn default() -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, PathBuf, f64)>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, PathBuf, f64, bool)>(1);
         let (result, results) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             while let Ok(mut job) = rx.recv() {
                 while let Ok(new) = rx.try_recv() {
                     job = new;
                 }
-                let text = load(&job.1, job.2);
+                let text = load_track(&job.1, job.2, job.3);
                 if result.send((job.0, text)).is_err() {
                     break;
                 }
+                crate::wake::rearm();
             }
         });
         Self {
@@ -365,14 +417,16 @@ impl Loader {
         }
         self.key = Some(key);
         self.generation = self.generation.wrapping_add(1);
-        self.pending = Some((self.generation, track.path.clone(), track.duration));
+        self.pending = Some((
+            self.generation,
+            track.path.clone(),
+            track.duration,
+            track.has_lyrics,
+        ));
         self.awaiting = true;
         true
     }
-    /// Lyrics are being read: the caller keeps polling quickly until they arrive.
-    pub fn busy(&self) -> bool {
-        self.awaiting
-    }
+    /// Flush a pending request if the worker channel has room.
     pub fn poll(&mut self) -> Option<Lyrics> {
         let mut current = None;
         while let Ok((id, lyrics)) = self.results.try_recv() {
@@ -396,17 +450,14 @@ mod tests {
     #[test]
     fn static_text_keeps_headings_and_removes_word_timing() {
         assert_eq!(
-            plain_text(
-                "[ar:Artist]\n[Verse 1]\n[00:01.00]<00:01.01>Hello <00:02.00>world",
-                10.
-            ),
+            plain_text("[ar:Artist]\n[Verse 1]\n[00:01.00]<00:01.01>Hello <00:02.00>world"),
             "[Verse 1]\nHello world"
         );
     }
     #[test]
     fn subtitles_preserve_words_without_identifiers_or_timing() {
         let s = "WEBVTT\n\nNOTE ignore this\n\nverse-1\n00:00:01.000 --> 00:00:03.000 align:start\n<v Singer><b>Hello</b> &amp; you\n\n2\n00:00:04,000 --> 00:00:05,000\nAnother verse";
-        assert_eq!(plain_text(s, 10.), "Hello & you\n\nAnother verse");
+        assert_eq!(plain_text(s), "Hello & you\n\nAnother verse");
     }
     #[test]
     fn unicode_and_legacy_local_text() {

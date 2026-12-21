@@ -17,6 +17,11 @@ pub struct Filter {
     pub favorites: bool,
     pub sort: u32,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterCatalog {
+    pub genres: Vec<String>,
+    pub years: Vec<String>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -24,7 +29,6 @@ pub struct Preferences {
     pub cover_size: u32,
     pub lyrics_size: u32,
     pub lyrics_width: u32,
-    pub accent: bool,
     pub meter: bool,
     pub history: bool,
     pub output: String,
@@ -38,7 +42,6 @@ impl Default for Preferences {
             cover_size: 1,
             lyrics_size: 19,
             lyrics_width: 64,
-            accent: false,
             meter: false,
             history: false,
             output: String::new(),
@@ -53,6 +56,31 @@ pub fn year(date: &str) -> &str {
         .unwrap_or("")
 }
 impl Filter {
+    pub fn is_active(&self) -> bool {
+        !self.genre.is_empty() || !self.year.is_empty() || self.quality != 0 || self.favorites
+    }
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.genre.is_empty() {
+            parts.push(self.genre.clone());
+        }
+        if !self.year.is_empty() {
+            if self.original_year {
+                parts.push(format!("Original {}", self.year));
+            } else {
+                parts.push(self.year.clone());
+            }
+        }
+        match self.quality {
+            1 => parts.push("Hi-Res".into()),
+            2 => parts.push("Up to 16/48".into()),
+            _ => {}
+        }
+        if self.favorites {
+            parts.push("Favorites".into());
+        }
+        parts.join(" · ")
+    }
     pub fn accepts(&self, track: &Track, favorites: &HashSet<PathBuf>) -> bool {
         let date = if self.original_year {
             &track.original_date
@@ -79,39 +107,50 @@ impl Filter {
         favorites: &HashSet<PathBuf>,
         query: &str,
     ) -> Vec<Rc<Album>> {
-        let query = query.to_lowercase();
+        let query_lower = query.to_lowercase();
+        let terms: Vec<&str> = query_lower.split_whitespace().collect();
+        let active = self.is_active();
         let mut selected: Vec<_> = albums
             .iter()
             .filter(|a| {
-                let text = format!("{} {} {}", a.artist, a.title, a.year).to_lowercase();
-                query.split_whitespace().all(|term| text.contains(term))
-                    && a.tracks.iter().any(|t| self.accepts(t, favorites))
+                terms.iter().all(|term| a.search_key.contains(term))
+                    && (!active || a.tracks.iter().any(|t| self.accepts(t, favorites)))
             })
             .cloned()
             .collect();
-        selected.sort_by_cached_key(|a| {
-            let t = a.tracks.first();
-            let date = t
-                .map(|t| {
-                    if self.sort == 3 {
-                        year(&t.original_date)
-                    } else {
-                        year(&t.date)
-                    }
-                })
-                .unwrap_or("");
-            let artist = a.artist.to_lowercase();
-            let title = a.title.to_lowercase();
-            match self.sort {
-                1 => (title, artist, date.to_string(), a.key.clone()),
-                2 | 3 => (
-                    format!("{}{}", if date.is_empty() { "1" } else { "0" }, date),
-                    artist,
-                    title,
-                    a.key.clone(),
-                ),
-                _ => (artist, date.to_string(), title, a.key.clone()),
+        selected.sort_by(|a, b| match self.sort {
+            1 => a
+                .title_lower
+                .cmp(&b.title_lower)
+                .then_with(|| a.artist_lower.cmp(&b.artist_lower))
+                .then_with(|| year(&a.year).cmp(year(&b.year)))
+                .then_with(|| a.key.cmp(&b.key)),
+            2 => {
+                let ay = year(&a.year);
+                let by = year(&b.year);
+                ay.is_empty()
+                    .cmp(&by.is_empty())
+                    .then_with(|| ay.cmp(by))
+                    .then_with(|| a.artist_lower.cmp(&b.artist_lower))
+                    .then_with(|| a.title_lower.cmp(&b.title_lower))
+                    .then_with(|| a.key.cmp(&b.key))
             }
+            3 => {
+                let ay = year(&a.original_year);
+                let by = year(&b.original_year);
+                ay.is_empty()
+                    .cmp(&by.is_empty())
+                    .then_with(|| ay.cmp(by))
+                    .then_with(|| a.artist_lower.cmp(&b.artist_lower))
+                    .then_with(|| a.title_lower.cmp(&b.title_lower))
+                    .then_with(|| a.key.cmp(&b.key))
+            }
+            _ => a
+                .artist_lower
+                .cmp(&b.artist_lower)
+                .then_with(|| year(&a.year).cmp(year(&b.year)))
+                .then_with(|| a.title_lower.cmp(&b.title_lower))
+                .then_with(|| a.key.cmp(&b.key)),
         });
         selected
     }
@@ -133,13 +172,14 @@ mod tests {
             bits: 24,
             ..a.clone()
         };
-        let album = Album {
-            key: "a".into(),
-            title: "A".into(),
-            artist: "B".into(),
-            year: "2002".into(),
-            tracks: vec![a.clone(), b.clone(), a.clone()],
-        };
+        let album = Album::new(
+            "a".into(),
+            "A".into(),
+            "B".into(),
+            "2002".into(),
+            "1978".into(),
+            vec![a.clone(), b.clone(), a.clone()],
+        );
         let f = Filter {
             year: "1978".into(),
             original_year: true,

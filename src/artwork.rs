@@ -1,15 +1,13 @@
-//! One thumbnail worker; bounded jobs, weak subscribers and a texture LRU.
-//! Small views share one thumbnail size, so switching between albums, artists,
-//! the feature strip and the player reuses the same decoded texture. After each
-//! library read the whole collection is warmed in the background, at lower
-//! priority than visible requests, which also revalidates changed artwork.
+//! Two-worker prioritized artwork cache with shared textures, content deduplication and
+//! event-driven wakeups. Small views share one thumbnail size, so switching between albums,
+//! artists, the feature strip and the player reuses the same decoded texture.
 use crate::{flac, model::Track, storage};
 use gtk::{gdk, gdk_pixbuf, gio, glib, prelude::*};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Condvar, Mutex, mpsc},
 };
 
 #[derive(Clone)]
@@ -23,11 +21,17 @@ struct Job {
     size: i32,
     warm: bool,
 }
+struct JobQueue {
+    visible: VecDeque<Job>,
+    warming: VecDeque<Job>,
+    closed: bool,
+}
 /// Edge of the shared thumbnail used by grids, cards, the feature strip and the dock.
 pub const THUMB: i32 = 200;
-/// Memory for decoded textures; warming stops earlier so visible requests keep room.
+/// Memory for unique decoded textures; warming stops earlier so visible requests keep room.
 const BUDGET: usize = 160 * 1024 * 1024;
 const WARM_BUDGET: usize = 96 * 1024 * 1024;
+const WORKERS: usize = 2;
 struct Pixels {
     bytes: glib::Bytes,
     width: i32,
@@ -35,22 +39,28 @@ struct Pixels {
     stride: i32,
     alpha: bool,
     path: Option<PathBuf>,
+    hash: [u8; 32],
 }
 struct Cached {
     key: String,
     texture: Option<gdk::Texture>,
+    hash: Option<[u8; 32]>,
     path: Option<PathBuf>,
     generation: u64,
 }
 pub struct ArtCache {
     textures: VecDeque<Cached>,
+    /// Key -> generation index for O(1) lookup without scanning the LRU deque.
+    index: HashMap<String, u64>,
+    /// Content hash -> (shared texture, reference count, byte size).
+    shared: HashMap<[u8; 32], (gdk::Texture, usize, usize)>,
     bytes: usize,
     waiting: Vec<(glib::WeakRef<gtk::Picture>, String)>,
     queued: VecDeque<Job>,
     warming: VecDeque<Job>,
     generation: u64,
     inflight: HashSet<String>,
-    jobs: mpsc::SyncSender<Job>,
+    worker_queue: Arc<(Mutex<JobQueue>, Condvar)>,
     results: mpsc::Receiver<(String, bool, Option<Pixels>)>,
     export: Option<String>,
     pub revision: u64,
@@ -59,29 +69,69 @@ pub struct ArtCache {
 }
 impl Default for ArtCache {
     fn default() -> Self {
-        let (jobs, rx) = mpsc::sync_channel::<Job>(2);
-        let (tx, results) = mpsc::sync_channel(16);
-        std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let result = decode_thumb(&job);
-                if tx.send((job.key, job.warm, result)).is_err() {
-                    break;
-                }
-            }
-        });
+        let worker_queue = Arc::new((
+            Mutex::new(JobQueue {
+                visible: VecDeque::new(),
+                warming: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let (tx, results) = mpsc::channel();
+        for i in 0..WORKERS {
+            let queue = worker_queue.clone();
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name(format!("flacker-art-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (mutex, cvar) = &*queue;
+                            let mut q = mutex.lock().unwrap();
+                            while q.visible.is_empty() && q.warming.is_empty() && !q.closed {
+                                q = cvar.wait(q).unwrap();
+                            }
+                            if q.closed {
+                                break;
+                            }
+                            q.visible.pop_front().or_else(|| q.warming.pop_front())
+                        };
+                        let Some(job) = job else { continue };
+                        let result = decode_thumb(&job);
+                        if tx.send((job.key, job.warm, result)).is_err() {
+                            break;
+                        }
+                        crate::wake::rearm();
+                    }
+                })
+                .ok();
+        }
         Self {
             textures: VecDeque::new(),
+            index: HashMap::new(),
+            shared: HashMap::new(),
             bytes: 0,
             waiting: Vec::new(),
             queued: VecDeque::new(),
             warming: VecDeque::new(),
             generation: 0,
             inflight: HashSet::new(),
-            jobs,
+            worker_queue,
             results,
             export: None,
             revision: 0,
             scale: 1,
+        }
+    }
+}
+impl Drop for ArtCache {
+    fn drop(&mut self) {
+        let (mutex, cvar) = &*self.worker_queue;
+        if let Ok(mut q) = mutex.lock() {
+            q.closed = true;
+            q.visible.clear();
+            q.warming.clear();
+            cvar.notify_all();
         }
     }
 }
@@ -139,6 +189,7 @@ impl ArtCache {
                 });
             }
         }
+        self.dispatch_workers();
     }
     pub fn request_file(&mut self, picture: &gtk::Picture, path: &Path, size: i32) {
         let size = self.pixels(size);
@@ -162,14 +213,17 @@ impl ArtCache {
         // cover crossfade has an outgoing image to fade from.
         self.waiting
             .retain(|(w, _)| w.upgrade().is_some_and(|p| p != *picture));
-        if let Some(i) = self.textures.iter().position(|t| t.key == job.key) {
-            let item = self.textures.remove(i).unwrap();
-            picture.set_paintable(item.texture.as_ref());
-            self.textures.push_front(item);
-        } else {
-            self.waiting.push((picture.downgrade(), job.key.clone()));
-            self.enqueue(job);
+        if self.index.contains_key(&job.key) {
+            if let Some(i) = self.textures.iter().position(|t| t.key == job.key) {
+                let item = self.textures.remove(i).unwrap();
+                picture.set_paintable(item.texture.as_ref());
+                self.textures.push_front(item);
+                return;
+            }
         }
+        self.waiting.push((picture.downgrade(), job.key.clone()));
+        self.enqueue(job);
+        self.dispatch_workers();
     }
     fn enqueue(&mut self, job: Job) {
         self.waiting.retain(|(w, _)| w.upgrade().is_some());
@@ -189,20 +243,37 @@ impl ArtCache {
             self.revision = self.revision.wrapping_add(1);
         }
         self.export = Some(key.clone());
-        if !self.textures.iter().any(|t| t.key == key) {
+        if !self.index.contains_key(&key) {
             self.enqueue(Job {
                 key,
                 source: Source::Track(Box::new(track.clone()), embedded),
                 size: 320,
                 warm: false,
             });
+            self.dispatch_workers();
         }
     }
     pub fn exported(&self) -> Option<PathBuf> {
         self.export
             .as_ref()
+            .filter(|k| self.index.contains_key(*k))
             .and_then(|k| self.textures.iter().find(|c| &c.key == k))
             .and_then(|c| c.path.clone())
+    }
+    fn release_hash(&mut self, hash: Option<[u8; 32]>) {
+        if let Some(h) = hash {
+            let mut drop_entry = false;
+            if let Some((_, count, size_bytes)) = self.shared.get_mut(&h) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.bytes = self.bytes.saturating_sub(*size_bytes);
+                    drop_entry = true;
+                }
+            }
+            if drop_entry {
+                self.shared.remove(&h);
+            }
+        }
     }
     pub fn poll(&mut self) {
         while let Ok((key, warm, pixels)) = self.results.try_recv() {
@@ -210,22 +281,33 @@ impl ArtCache {
             let mut cached = Cached {
                 key,
                 texture: None,
+                hash: None,
                 path: None,
                 generation: self.generation,
             };
             if let Some(p) = pixels {
-                let pix = gdk_pixbuf::Pixbuf::from_bytes(
-                    &p.bytes,
-                    gdk_pixbuf::Colorspace::Rgb,
-                    p.alpha,
-                    8,
-                    p.width,
-                    p.height,
-                    p.stride,
-                );
-                cached.texture = Some(gdk::Texture::for_pixbuf(&pix));
+                let texture = if let Some((existing, count, _)) = self.shared.get_mut(&p.hash) {
+                    *count += 1;
+                    existing.clone()
+                } else {
+                    let pix = gdk_pixbuf::Pixbuf::from_bytes(
+                        &p.bytes,
+                        gdk_pixbuf::Colorspace::Rgb,
+                        p.alpha,
+                        8,
+                        p.width,
+                        p.height,
+                        p.stride,
+                    );
+                    let tex = gdk::Texture::for_pixbuf(&pix);
+                    let size_bytes = p.width as usize * p.height as usize * 4;
+                    self.shared.insert(p.hash, (tex.clone(), 1, size_bytes));
+                    self.bytes += size_bytes;
+                    tex
+                };
+                cached.texture = Some(texture);
+                cached.hash = Some(p.hash);
                 cached.path = p.path;
-                self.bytes += p.width as usize * p.height as usize * 4;
             }
             self.waiting.retain(|(w, k)| {
                 let Some(p) = w.upgrade() else { return false };
@@ -239,89 +321,79 @@ impl ArtCache {
             if self.export.as_ref() == Some(&cached.key) {
                 self.revision = self.revision.wrapping_add(1);
             }
+            self.index.insert(cached.key.clone(), cached.generation);
             // A revalidated entry keeps its place in the LRU; a new warm entry
             // is the first candidate for eviction, a visible one the last.
             if let Some(i) = self.textures.iter().position(|t| t.key == cached.key) {
                 let old = std::mem::replace(&mut self.textures[i], cached);
-                if let Some(t) = old.texture {
-                    self.bytes -= t.width() as usize * t.height() as usize * 4;
-                }
+                self.release_hash(old.hash);
             } else if warm {
                 self.textures.push_back(cached);
             } else {
                 self.textures.push_front(cached);
             }
-            while self.textures.len() > 4096 || self.bytes > BUDGET {
+            let mut checked = 0;
+            while (self.textures.len() > 4096 || self.bytes > BUDGET)
+                && checked < self.textures.len()
+            {
                 let Some(old) = self.textures.pop_back() else {
                     break;
                 };
                 if self.export.as_ref() == Some(&old.key) && self.textures.len() > 1 {
                     self.textures.push_front(old);
+                    checked += 1;
                     continue;
                 }
-                if let Some(t) = old.texture {
-                    self.bytes -= t.width() as usize * t.height() as usize * 4;
-                }
+                self.index.remove(&old.key);
+                self.release_hash(old.hash);
             }
         }
+        self.dispatch_workers();
+    }
+    fn dispatch_workers(&mut self) {
         self.waiting.retain(|(w, _)| w.upgrade().is_some());
-        while let Some(job) = self.queued.pop_front() {
+        let (mutex, cvar) = &*self.worker_queue;
+        let mut q = mutex.lock().unwrap();
+        let mut notified = false;
+        while q.visible.len() < WORKERS * 2 {
+            let Some(job) = self.queued.pop_front() else {
+                break;
+            };
             if self.export.as_ref() != Some(&job.key)
                 && !self.waiting.iter().any(|(_, k)| *k == job.key)
             {
                 continue;
             }
-            if !self.send(job) {
-                return;
-            }
+            self.inflight.insert(job.key.clone());
+            q.visible.push_back(job);
+            notified = true;
         }
-        // Background warming only uses the worker when nothing visible waits.
-        while self.bytes < WARM_BUDGET {
+        // Background warming uses workers only when no visible work is waiting.
+        while self.bytes < WARM_BUDGET
+            && q.visible.is_empty()
+            && self.queued.is_empty()
+            && q.warming.len() < WORKERS
+        {
             let Some(job) = self.warming.pop_front() else {
                 break;
             };
-            let fresh = self
-                .textures
-                .iter()
-                .any(|t| t.key == job.key && t.generation == self.generation);
-            if fresh || self.inflight.contains(&job.key) {
+            if self.index.get(&job.key) == Some(&self.generation)
+                || self.inflight.contains(&job.key)
+            {
                 continue;
             }
-            if !self.send(job) {
-                break;
-            }
+            self.inflight.insert(job.key.clone());
+            q.warming.push_back(job);
+            notified = true;
         }
-    }
-    /// Work remains for the worker or for the next poll.
-    pub fn busy(&self) -> bool {
-        !self.inflight.is_empty()
-            || !self.queued.is_empty()
-            || (!self.warming.is_empty() && self.bytes < WARM_BUDGET)
-    }
-    /// Hand a job to the worker; false (job kept) when its channel is full.
-    fn send(&mut self, job: Job) -> bool {
-        let key = job.key.clone();
-        let warm = job.warm;
-        match self.jobs.try_send(job) {
-            Ok(()) => {
-                self.inflight.insert(key);
-                true
-            }
-            Err(mpsc::TrySendError::Full(job)) => {
-                if warm {
-                    self.warming.push_front(job);
-                } else {
-                    self.queued.push_front(job);
-                }
-                false
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        if notified {
+            cvar.notify_all();
         }
     }
 }
 fn decode_thumb(job: &Job) -> Option<Pixels> {
-    let path = match &job.source {
-        Source::Track(t, embedded) => cached_cover(t, *embedded, job.size)?,
+    let (pix, path) = match &job.source {
+        Source::Track(t, embedded) => load_cover_pixbuf(t, *embedded, job.size)?,
         Source::File(p) => {
             if p.metadata().ok()?.len() > 64 * 1024 * 1024 {
                 return None;
@@ -330,17 +402,30 @@ fn decode_thumb(job: &Job) -> Option<Pixels> {
             if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 64_000_000 {
                 return None;
             }
-            p.clone()
+            let pix = gdk_pixbuf::Pixbuf::from_file_at_scale(p, job.size, job.size, true).ok()?;
+            (pix, p.clone())
         }
     };
-    let p = gdk_pixbuf::Pixbuf::from_file_at_scale(&path, job.size, job.size, true).ok()?;
+    let bytes = pix.read_pixel_bytes();
+    let width = pix.width();
+    let height = pix.height();
+    let stride = pix.rowstride();
+    let alpha = pix.has_alpha();
+    let mut hasher = Sha256::new();
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(stride.to_le_bytes());
+    hasher.update([u8::from(alpha)]);
+    hasher.update(bytes.as_ref());
+    let hash: [u8; 32] = hasher.finalize().into();
     Some(Pixels {
-        bytes: p.read_pixel_bytes(),
-        width: p.width(),
-        height: p.height(),
-        stride: p.rowstride(),
-        alpha: p.has_alpha(),
+        bytes,
+        width,
+        height,
+        stride,
+        alpha,
         path: Some(path),
+        hash,
     })
 }
 /// Cover image next to the track (a disc folder) or in the album folder: cover, folder or
@@ -379,27 +464,39 @@ pub fn external(track: &Track) -> Option<PathBuf> {
     }
     None
 }
-pub fn cached_cover(track: &Track, embedded: bool, size: i32) -> Option<PathBuf> {
+fn load_cover_pixbuf(
+    track: &Track,
+    embedded: bool,
+    size: i32,
+) -> Option<(gdk_pixbuf::Pixbuf, PathBuf)> {
     let external = external(track);
     let ext_stamp = external
         .as_ref()
         .and_then(|p| p.metadata().ok())
         .and_then(|m| m.modified().ok());
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(format!(
+    let cache_identity = match external.as_ref() {
+        Some(ext) if !track.has_cover || !embedded => {
+            format!("ext:{}:{size}:{ext_stamp:?}", ext.display())
+        }
+        _ => format!(
             "{}:{}:{size}:{embedded}:{ext_stamp:?}",
             track.path.display(),
             track.modified
-        ))
-    );
+        ),
+    };
+    let digest = format!("{:x}", Sha256::digest(cache_identity));
     let target = storage::cache_dir()
         .join("covers")
         .join(format!("{digest}.png"));
     if target.is_file() {
-        return Some(target);
+        if let Ok(pix) = gdk_pixbuf::Pixbuf::from_file_at_scale(&target, size, size, true) {
+            return Some((pix, target));
+        }
     }
     let embedded_image = || {
+        if !track.has_cover {
+            return None;
+        }
         flac::read_options(&track.path, false, true)
             .ok()
             .and_then(|m| m.picture)
@@ -428,9 +525,11 @@ pub fn cached_cover(track: &Track, embedded: bool, size: i32) -> Option<PathBuf>
     } else {
         local_image().or_else(embedded_image)
     }?;
-    let bytes = pix.save_to_bufferv("png", &[]).ok()?;
-    storage::cache_write(&target, &bytes).ok()?;
-    Some(target)
+    // Persist with fast PNG compression and return the in-memory pixels directly (no re-decode).
+    if let Ok(bytes) = pix.save_to_bufferv("png", &[("compression", "1")]) {
+        let _ = storage::cache_write(&target, &bytes);
+    }
+    Some((pix, target))
 }
 pub fn prune() {
     let dir = storage::cache_dir().join("covers");

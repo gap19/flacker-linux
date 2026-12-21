@@ -36,6 +36,7 @@ pub enum Command {
     SeekRelative(f64),
     Jump(usize),
     Volume(f64),
+    ToggleMute,
     Shuffle(bool),
     Repeat(Repeat),
     Favorite,
@@ -49,6 +50,10 @@ pub enum Command {
     OpenPaths(Vec<PathBuf>),
     /// Tracks resolved off the interface thread for `OpenPaths`, with per-file problems.
     Opened(u64, Vec<Track>, Vec<String>),
+    AppendPaths(Vec<PathBuf>),
+    Appended(Vec<Track>, Vec<String>),
+    Playlists,
+    DeletePlaylist(PathBuf),
     SavePlaylist,
     SaveNamedPlaylist(String),
     QueueMove(usize, usize),

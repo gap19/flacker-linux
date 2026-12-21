@@ -234,6 +234,12 @@ mod sleeve {
             if let Some(c) = self.child.borrow().as_ref() {
                 obj.snapshot_child(c, s);
             }
+            // Subtle hairline edge so pure-white and pure-black sleeves stay framed on either theme.
+            s.append_border(
+                &gsk::RoundedRect::from_rect(bounds, 2.),
+                &[1., 1., 1., 1.],
+                &[color(0.5, 0.56, 0.58, 0.22); 4],
+            );
             if lift > 0.001 {
                 s.push_clip(&bounds);
                 let center = (0.5 + x * 0.18) * w;

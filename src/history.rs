@@ -52,6 +52,7 @@ impl History {
         self.dirty = true;
     }
     pub fn save(&mut self) -> std::io::Result<()> {
+        storage::flush_async();
         if self.dirty {
             storage::atomic_write(
                 &storage::data_dir().join("history.json"),
@@ -60,6 +61,14 @@ impl History {
             self.dirty = false;
         }
         Ok(())
+    }
+    pub fn save_async(&mut self) {
+        if self.dirty {
+            if let Ok(bytes) = serde_json::to_vec(&self.entries) {
+                storage::atomic_write_async(storage::data_dir().join("history.json"), bytes);
+                self.dirty = false;
+            }
+        }
     }
     pub fn clear(&mut self) -> std::io::Result<()> {
         self.entries.clear();

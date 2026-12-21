@@ -28,7 +28,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
@@ -131,8 +131,12 @@ pub struct Ui {
     pub player: RefCell<Player>,
     /// Shared with worker threads (opening files reuses what the library read).
     tracks: RefCell<Arc<Vec<Track>>>,
+    catalog: RefCell<crate::collection::FilterCatalog>,
     /// Bumped by every new playback choice; a late `Opened` result is then dropped.
     open_generation: Cell<u64>,
+    saved_queue_rev: Cell<u64>,
+    lyrics_revision: Cell<u64>,
+    playlists_dialog: RefCell<Option<glib::WeakRef<adw::Dialog>>>,
     albums: RefCell<Vec<Rc<Album>>>,
     view: RefCell<View>,
     query: RefCell<String>,
@@ -162,6 +166,7 @@ pub struct Ui {
     seek: gtk::Scale,
     seek_updating: Rc<Cell<bool>>,
     seek_touched: Rc<Cell<Option<Instant>>>,
+    mute_button: gtk::Button,
     volume_control: gtk::Scale,
     audio_label: RefCell<Option<(gtk::Label, gtk::Label)>>,
     last_output: RefCell<String>,
@@ -173,13 +178,12 @@ pub struct Ui {
     favorite_paths: Rc<RefCell<HashSet<PathBuf>>>,
     lyrics_view: RefCell<Option<(gtk::Label, gtk::TextView, gtk::TextTag)>>,
     now_parts: RefCell<Option<screens::NowParts>>,
-    art_pump: Cell<bool>,
     lyrics_loader: RefCell<lyrics::Loader>,
     now_tab: Rc<RefCell<String>>,
     /// Path of the current track, shared with every track list so its row is marked.
     last_track: Rc<RefCell<Option<PathBuf>>>,
     /// Track rows alive in any list; their "current" mark follows track changes.
-    track_rows: Rc<RefCell<Vec<screens::TrackRow>>>,
+    track_rows: Rc<RefCell<HashMap<usize, screens::TrackRow>>>,
     last_save: Cell<Instant>,
     nav: Vec<(View, gtk::Button)>,
     nav_root: gtk::Box,
@@ -198,7 +202,7 @@ pub struct Ui {
     short_grid: Cell<bool>,
     mpris: RefCell<Option<mpris::Service>>,
     narrow: Cell<bool>,
-    tick_pace: Cell<Duration>,
+    tick_pace: Cell<Option<Duration>>,
     layout_sensor: gtk::DrawingArea,
     layout_ticks: Cell<u32>,
     layout_queued: Cell<bool>,
@@ -275,13 +279,34 @@ impl Ui {
         search.set_max_width_chars(22);
         header.pack_end(&search);
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        let search_gen = Rc::new(Cell::new(0u64));
         let s = tx.clone();
+        let sg = search_gen.clone();
         search.connect_search_changed(move |e| {
+            let text = e.text().to_string();
+            let id = sg.get().wrapping_add(1);
+            sg.set(id);
+            if text.is_empty() {
+                let _ = s.send(Command::Search(text));
+                return;
+            }
+            let sg = sg.clone();
+            let s = s.clone();
+            glib::timeout_add_local_once(Duration::from_millis(90), move || {
+                if sg.get() == id {
+                    let _ = s.send(Command::Search(text));
+                }
+            });
+        });
+        let s = tx.clone();
+        search.connect_activate(move |e| {
+            search_gen.set(search_gen.get().wrapping_add(1));
             let _ = s.send(Command::Search(e.text().to_string()));
         });
         let menu = gio::Menu::new();
         menu.append(Some("Add folder…"), Some("app.add-folder"));
         menu.append(Some("Open FLAC or playlist…"), Some("app.open"));
+        menu.append(Some("Saved playlists…"), Some("app.playlists"));
         menu.append(Some("Refresh library"), Some("app.scan"));
         menu.append(Some("Focus Mode"), Some("app.presentation"));
         menu.append(Some("Recently played"), Some("app.recent"));
@@ -449,6 +474,13 @@ impl Ui {
         connect(&favorite_button, &tx, Command::Favorite);
         mode_row.append(&favorite_button);
         modes.append(&mode_row);
+        let volume_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        volume_box.set_valign(gtk::Align::Center);
+        let mute_button = icon_button("audio-volume-high-symbolic", "Mute (M)");
+        mute_button.add_css_class("flat");
+        mute_button.add_css_class("mute-button");
+        connect(&mute_button, &tx, Command::ToggleMute);
+        volume_box.append(&mute_button);
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.01);
         volume.set_value(settings.volume);
         volume.set_draw_value(false);
@@ -459,7 +491,19 @@ impl Ui {
         volume.connect_value_changed(move |v| {
             let _ = s.send(Command::Volume(v.value()));
         });
-        modes.append(&volume);
+        volume_box.append(&volume);
+        let scroll_vol = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let s = tx.clone();
+        let vol_ref = volume.downgrade();
+        scroll_vol.connect_scroll(move |_, _, dy| {
+            if let Some(v) = vol_ref.upgrade() {
+                let next = (v.value() - dy * 0.05).clamp(0., 1.);
+                let _ = s.send(Command::Volume(next));
+            }
+            glib::Propagation::Stop
+        });
+        volume_box.add_controller(scroll_vol);
+        modes.append(&volume_box);
         deck_top.set_end_widget(Some(&modes));
         deck.append(&deck_top);
         let timeline = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -507,6 +551,7 @@ impl Ui {
         frame.set_measure_overlay(&sensor, false);
         toast.set_child(Some(&frame));
         window.set_content(Some(&toast));
+        let saved_queue_rev = player.queue_revision();
         let ui = Rc::new(Self {
             experience: experience::Experience::default(),
             app: app.clone(),
@@ -518,7 +563,11 @@ impl Ui {
             settings: RefCell::new(settings),
             player: RefCell::new(player),
             tracks: RefCell::new(Arc::new(Vec::new())),
+            catalog: RefCell::new(crate::collection::FilterCatalog::default()),
             open_generation: Cell::new(0),
+            saved_queue_rev: Cell::new(saved_queue_rev),
+            lyrics_revision: Cell::new(0),
+            playlists_dialog: RefCell::new(None),
             albums: RefCell::new(Vec::new()),
             view: RefCell::new(View::Albums),
             query: RefCell::new(String::new()),
@@ -548,6 +597,7 @@ impl Ui {
             seek,
             seek_updating: Rc::new(Cell::new(false)),
             seek_touched: Rc::new(Cell::new(None)),
+            mute_button,
             volume_control: volume,
             audio_label: RefCell::new(None),
             last_output: RefCell::new(String::new()),
@@ -559,11 +609,10 @@ impl Ui {
             favorite_paths: Rc::new(RefCell::new(HashSet::new())),
             lyrics_view: RefCell::new(None),
             now_parts: RefCell::new(None),
-            art_pump: Cell::new(false),
             lyrics_loader: RefCell::new(lyrics::Loader::default()),
             now_tab: Rc::new(RefCell::new("lyrics".into())),
             last_track: Rc::new(RefCell::new(None)),
-            track_rows: Rc::new(RefCell::new(Vec::new())),
+            track_rows: Rc::new(RefCell::new(HashMap::new())),
             last_save: Cell::new(Instant::now()),
             nav,
             nav_root: sidebar,
@@ -580,7 +629,7 @@ impl Ui {
             short_grid: Cell::new(false),
             mpris: RefCell::new(None),
             narrow: Cell::new(false),
-            tick_pace: Cell::new(Duration::from_millis(150)),
+            tick_pace: Cell::new(None),
             layout_sensor: sensor,
             layout_ticks: Cell::new(0),
             layout_queued: Cell::new(false),
@@ -612,6 +661,7 @@ impl Ui {
         for (name, c) in [
             ("add-folder", Command::AddFolder),
             ("open", Command::OpenFiles),
+            ("playlists", Command::Playlists),
             ("scan", Command::Scan),
             ("preferences", Command::Preferences),
             ("about", Command::About),
@@ -650,18 +700,21 @@ impl Ui {
         app.add_action(&focus);
         app.set_accels_for_action("app.search", &["<Control>f"]);
         app.set_accels_for_action("app.open", &["<Control>o"]);
+        app.set_accels_for_action("app.playlists", &["<Control><Shift>p"]);
+        app.set_accels_for_action("app.preferences", &["<Control>comma"]);
+        app.set_accels_for_action("app.scan", &["<Control>r", "F5"]);
         app.set_accels_for_action("app.next", &["<Alt>Right"]);
         app.set_accels_for_action("app.previous", &["<Alt>Left"]);
         app.set_accels_for_action("app.quit", &["<Control>q"]);
         app.set_accels_for_action("app.now", &["<Control>j"]);
         app.set_accels_for_action("app.presentation", &["<Control><Shift>f"]);
         let key = gtk::EventControllerKey::new();
-        // Capture phase: Space plays or pauses before a focused button (Back, a track row)
-        // could take it, everywhere except text fields.
+        // Capture phase: Space plays/pauses and M mutes before focused buttons take them,
+        // everywhere except text fields.
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&ui);
         key.connect_key_pressed(move |_, key, _, modifiers| {
-            if key == gdk::Key::space && modifiers.is_empty() {
+            if modifiers.is_empty() && matches!(key, gdk::Key::space | gdk::Key::m | gdk::Key::M) {
                 if let Some(ui) = weak.upgrade() {
                     let editing = gtk::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|w| {
                         w.is::<gtk::Text>()
@@ -670,7 +723,12 @@ impl Ui {
                             || w.is::<gtk::TextView>()
                     });
                     if !editing {
-                        let _ = ui.sender.send(Command::Toggle);
+                        let cmd = if key == gdk::Key::space {
+                            Command::Toggle
+                        } else {
+                            Command::ToggleMute
+                        };
+                        let _ = ui.sender.send(cmd);
                         return glib::Propagation::Stop;
                     }
                 }
@@ -687,6 +745,11 @@ impl Ui {
                 let _ = ui.player.borrow_mut().stop();
             }
             glib::Propagation::Proceed
+        });
+        ui.window.connect_destroy(|_| {
+            ALIVE.with(|a| {
+                a.replace(None);
+            });
         });
         let weak = Rc::downgrade(&ui);
         adw::StyleManager::default().connect_dark_notify(move |_| {
@@ -705,6 +768,7 @@ impl Ui {
             ui.window.add_css_class("compact");
         }
         ui.display_quality.set_visible(!compact);
+        ui.mute_button.set_visible(!compact);
         ui.apply_theme();
         // The scale known before mapping (X11, or the display's default) for the first page.
         ui.art.borrow_mut().set_scale(ui.window.scale_factor());
@@ -716,6 +780,7 @@ impl Ui {
             let _ = ui.sender.send(Command::OpenPaths(initial));
         }
         CURRENT.with(|c| c.replace(Rc::downgrade(&ui)));
+        ALIVE.with(|a| a.replace(Some(ui.clone())));
         crate::wake::set_hook(dispatch);
         schedule_tick(&ui);
         let weak = Rc::downgrade(&ui);
@@ -764,8 +829,8 @@ impl Ui {
         std::thread::spawn(artwork::prune);
         Ok(ui)
     }
-    /// How soon the next tick is needed: fast only while something moves on screen.
-    fn tick_interval(&self) -> Duration {
+    /// How soon the next tick is needed: only while playback advances or UI smoke tests run.
+    fn tick_interval(&self) -> Option<Duration> {
         let shown = self.window.is_mapped() && !self.window.is_suspended();
         let focus = self
             .experience
@@ -777,26 +842,25 @@ impl Ui {
             let p = self.player.borrow();
             p.playing || p.intends_playing()
         };
-        let busy = self.scanning.get()
-            || self.art.borrow().busy()
-            || self.lyrics_loader.borrow().busy()
-            || std::env::var_os("FLACKER_UI_SMOKE").is_some();
-        Duration::from_millis(if busy || (playing && (shown || focus)) {
-            150
+        let smoke = std::env::var_os("FLACKER_UI_SMOKE").is_some();
+        if smoke || (playing && (shown || focus)) {
+            Some(Duration::from_millis(150))
         } else if playing {
-            // Minimized: no timeline to draw, only track ends and errors to notice.
-            500
+            // Minimized: no timeline to draw, only periodic checkpoints and bus fallback.
+            Some(Duration::from_millis(1000))
         } else {
-            1000
-        })
+            None
+        }
     }
     fn notify(&self, text: &str) {
         self.toast.add_toast(adw::Toast::new(text));
     }
-    fn save(&self) {
-        let mut s = self.settings.borrow_mut();
+    fn update_settings_snapshot(&self, s: &mut Settings) {
         let p = self.player.borrow();
-        s.queue = p.queue();
+        let rev = p.queue_revision();
+        if self.saved_queue_rev.replace(rev) != rev {
+            s.queue = p.queue();
+        }
         s.position = p.position();
         s.volume = p.volume;
         // A maximized window is remembered as such; its normal size is kept for later.
@@ -805,12 +869,22 @@ impl Ui {
             s.width = self.window.width();
             s.height = self.window.height();
         }
+    }
+    fn save(&self) {
+        let mut s = self.settings.borrow_mut();
+        self.update_settings_snapshot(&mut s);
         if let Err(e) = self.experience.history.borrow_mut().save() {
             eprintln!("Could not save history: {e}");
         }
         if let Err(e) = s.save() {
             eprintln!("Could not save preferences: {e}");
         }
+    }
+    fn save_checkpoint(&self) {
+        let mut s = self.settings.borrow_mut();
+        self.update_settings_snapshot(&mut s);
+        self.experience.history.borrow_mut().save_async();
+        s.save_async();
     }
     fn apply_theme(&self) {
         let theme = self.settings.borrow().theme.clone();
@@ -839,6 +913,7 @@ impl Ui {
         self.scan_cancel.store(false, Ordering::Relaxed);
         self.spinner.start();
         self.scan_cancel_button.set_visible(true);
+        self.status.set_visible(true);
         self.status.set_text("Refreshing the collection…");
         library::start_scan(
             self.settings.borrow().roots.clone(),
@@ -855,29 +930,7 @@ impl Ui {
             .borrow_mut()
             .warm(&covers, self.settings.borrow().prefer_embedded);
     }
-    /// Poll the artwork worker quickly only while covers are pending; the
-    /// regular 150 ms tick covers the idle case.
-    fn pump_art(self: &Rc<Self>) {
-        if self.art_pump.get() || !self.art.borrow().busy() {
-            return;
-        }
-        self.art_pump.set(true);
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(15), move || {
-            let Some(ui) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            ui.art.borrow_mut().poll();
-            if ui.art.borrow().busy() {
-                glib::ControlFlow::Continue
-            } else {
-                ui.art_pump.set(false);
-                glib::ControlFlow::Break
-            }
-        });
-    }
-    /// Handle pending commands and scan events. Senders wake this at once (see `wake`); the
-    /// timer tick calls it too, as a fallback.
+    /// Handle pending commands and scan events. Senders wake this at once (see `wake`).
     fn drain(self: &Rc<Self>) {
         // A bounded batch keeps the interface responsive; the rest runs right after.
         let mut handled = 0;
@@ -896,6 +949,20 @@ impl Ui {
         }
         while let Ok(event) = self.scan_receiver.try_recv() {
             match event {
+                ScanEvent::Cached {
+                    tracks,
+                    albums,
+                    catalog,
+                } => {
+                    if self.tracks.borrow().is_empty() {
+                        let albums: Vec<Rc<Album>> = albums.into_iter().map(Rc::new).collect();
+                        self.albums.replace(albums);
+                        self.tracks.replace(Arc::new(tracks));
+                        self.catalog.replace(catalog);
+                        self.warm_art();
+                        self.render();
+                    }
+                }
                 ScanEvent::Progress(n) => self.status.set_text(&format!(
                     "{} found…",
                     presentation::count(n, "track", "tracks")
@@ -904,12 +971,14 @@ impl Ui {
                     self.scanning.set(false);
                     self.spinner.stop();
                     self.scan_cancel_button.set_visible(false);
+                    self.status.set_visible(false);
                     let errors = r.errors.len();
                     let mut changed = false;
                     if !r.cancelled {
                         let albums: Vec<Rc<Album>> = r.albums.into_iter().map(Rc::new).collect();
                         changed =
                             **self.tracks.borrow() != r.tracks || *self.albums.borrow() != albums;
+                        self.catalog.replace(r.catalog);
                         if changed {
                             self.albums.replace(albums);
                             self.tracks.replace(Arc::new(r.tracks));
@@ -963,26 +1032,24 @@ impl Ui {
                     self.scanning.set(false);
                     self.spinner.stop();
                     self.scan_cancel_button.set_visible(false);
+                    self.status.set_visible(false);
                     self.status.set_text("Reading failed");
                     self.notify(&e);
                 }
             }
         }
+        self.status.set_visible(self.scanning.get());
+        self.status.set_tooltip_text(Some(&self.status.text()));
     }
-    fn tick(self: &Rc<Self>) {
-        self.smoke_tick();
+    fn poll_workers_and_player(self: &Rc<Self>) {
         self.art.borrow_mut().poll();
-        self.pump_art();
         let lyrics = self.lyrics_loader.borrow_mut().poll();
         if let Some(lyrics) = lyrics {
             self.lyrics.replace(lyrics);
-            if let Some(m) = self.experience.focus.borrow().as_ref() {
-                m.serial.set(u64::MAX);
-            }
+            self.lyrics_revision
+                .set(self.lyrics_revision.get().wrapping_add(1));
             self.show_lyrics();
         }
-        self.experience_tick();
-        self.drain();
         let events = self.player.borrow_mut().poll();
         for event in events {
             match event {
@@ -1001,20 +1068,25 @@ impl Ui {
             }
         }
         self.refresh_transport();
-        if self.last_save.get().elapsed() > Duration::from_secs(15) {
-            self.save();
+        if let Some(service) = self.mpris.borrow().as_ref() {
+            service.update(self);
+        }
+    }
+    fn tick(self: &Rc<Self>) {
+        self.smoke_tick();
+        self.drain();
+        self.poll_workers_and_player();
+        self.experience_tick();
+        let playing = self.player.borrow().playing;
+        if playing && self.last_save.get().elapsed() > Duration::from_secs(30) {
+            self.save_checkpoint();
             self.last_save.set(Instant::now());
         }
-        self.status.set_visible(self.scanning.get());
-        self.status.set_tooltip_text(Some(&self.status.text()));
         // Safety net for layout changes no signal reports (dock height after a font change).
         let count = self.layout_ticks.get().wrapping_add(1);
         self.layout_ticks.set(count);
         if count % 12 == 0 {
             self.update_layout();
-        }
-        if let Some(service) = self.mpris.borrow().as_ref() {
-            service.update(self);
         }
     }
     /// Compact mode, navigation placement and dock reserve for the current window size.
@@ -1053,6 +1125,7 @@ impl Ui {
                 self.window.remove_css_class("compact");
             }
             self.display_quality.set_visible(!narrow);
+            self.mute_button.set_visible(!narrow);
             self.render();
             // Compact styles change the dock height on the next allocation, which no resize
             // reports: measure the reserve again once that frame is laid out.
@@ -1088,6 +1161,24 @@ impl Ui {
         let duration = p.duration();
         if (self.volume_control.value() - p.volume).abs() > 0.00001 {
             self.volume_control.set_value(p.volume);
+        }
+        let vol_icon = if p.muted || p.volume <= 0.001 {
+            "audio-volume-muted-symbolic"
+        } else if p.volume < 0.34 {
+            "audio-volume-low-symbolic"
+        } else if p.volume < 0.67 {
+            "audio-volume-medium-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        };
+        if self.mute_button.icon_name().as_deref() != Some(vol_icon) {
+            self.mute_button.set_icon_name(vol_icon);
+        }
+        let mute_tip = if p.muted { "Unmute (M)" } else { "Mute (M)" };
+        if self.mute_button.tooltip_text().as_deref() != Some(mute_tip) {
+            self.mute_button.set_tooltip_text(Some(mute_tip));
+            self.mute_button
+                .update_property(&[gtk::accessible::Property::Label(mute_tip)]);
         }
         if *self.last_output.borrow() != p.output {
             self.last_output.replace(p.output.clone());
@@ -1209,7 +1300,7 @@ impl Ui {
     fn mark_track_rows(&self) {
         let current = self.last_track.borrow().clone();
         let favorites = self.favorite_paths.borrow();
-        self.track_rows.borrow_mut().retain(|(weak, path)| {
+        self.track_rows.borrow_mut().retain(|_, (weak, path)| {
             let Some(row) = weak.upgrade() else {
                 return false;
             };
@@ -1269,6 +1360,8 @@ impl Ui {
                     source: "Reading local lyrics…".into(),
                     ..Default::default()
                 });
+                self.lyrics_revision
+                    .set(self.lyrics_revision.get().wrapping_add(1));
             }
             if notify && self.settings.borrow().notifications {
                 let n = gio::Notification::new(&t.title);
@@ -1283,6 +1376,8 @@ impl Ui {
             self.deck_cover.set_paintable(gtk::gdk::Paintable::NONE);
             self.lyrics_loader.borrow_mut().invalidate();
             self.lyrics.replace(Lyrics::default());
+            self.lyrics_revision
+                .set(self.lyrics_revision.get().wrapping_add(1));
             self.favorite_button.set_icon_name("non-starred-symbolic");
         }
         let view = self.view.borrow().clone();
@@ -1362,14 +1457,16 @@ impl Ui {
                     } else {
                         "Added to play next."
                     });
-                    if *self.view.borrow() == View::Now {
+                    if *self.view.borrow() == View::Now && !self.refresh_now_queue() {
                         self.render();
                     }
                 }
             }
             Command::UndoRemove => {
                 if self.player.borrow_mut().undo_remove() {
-                    self.render();
+                    if *self.view.borrow() != View::Now || !self.refresh_now_queue() {
+                        self.render();
+                    }
                     self.notify("Track restored to the queue.");
                 }
             }
@@ -1396,6 +1493,10 @@ impl Ui {
                         }
                         _ => {}
                     }
+                }
+                if key == "lyrics_size" {
+                    self.lyrics_revision
+                        .set(self.lyrics_revision.get().wrapping_add(1));
                 }
                 if !matches!(key.as_str(), "lyrics_size" | "clock") {
                     self.render();
@@ -1467,7 +1568,7 @@ impl Ui {
                 } else {
                     format!("{n} tracks added to the queue")
                 });
-                if *self.view.borrow() == View::Now {
+                if *self.view.borrow() == View::Now && !self.refresh_now_queue() {
                     self.render();
                 }
             }
@@ -1512,7 +1613,15 @@ impl Ui {
             Command::Volume(v) => {
                 let mut p = self.player.borrow_mut();
                 p.volume = v.clamp(0., 1.);
+                if p.muted && p.volume > 0. {
+                    p.muted = false;
+                }
                 p.apply_volume();
+            }
+            Command::ToggleMute => {
+                let mut p = self.player.borrow_mut();
+                let next = !p.muted;
+                p.set_muted(next);
             }
             Command::Shuffle(s) => {
                 self.player.borrow_mut().set_shuffle(s)?;
@@ -1646,6 +1755,48 @@ impl Ui {
                     self.render();
                 }
             }
+            Command::AppendPaths(paths) => {
+                let known = self.tracks.borrow().clone();
+                let sender = self.sender.clone();
+                std::thread::spawn(move || {
+                    let known: HashMap<&std::path::Path, &Track> =
+                        known.iter().map(|t| (t.path.as_path(), t)).collect();
+                    let (tracks, problems) = open_paths(paths, &known);
+                    let _ = sender.send(Command::Appended(tracks, problems));
+                });
+            }
+            Command::Appended(tracks, problems) => {
+                match problems.as_slice() {
+                    [] => {}
+                    [one] => self.notify(one),
+                    [first, rest @ ..] => self.notify(&format!(
+                        "{first} (and {} more)",
+                        presentation::count(rest.len(), "problem", "problems")
+                    )),
+                }
+                if !tracks.is_empty() {
+                    self.handle(Command::Append(tracks))?;
+                }
+            }
+            Command::Playlists => self.playlists_dialog(),
+            Command::DeletePlaylist(path) => {
+                let dir = storage::data_dir().join("playlists");
+                if path.parent() != Some(dir.as_path()) {
+                    return Err(
+                        "Only saved playlists inside FLACker's data folder can be removed.".into(),
+                    );
+                }
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+                self.notify("Playlist deleted.");
+                if let Some(d) = self
+                    .playlists_dialog
+                    .borrow()
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                {
+                    self.populate_playlists_dialog(&d);
+                }
+            }
             Command::SavePlaylist => {
                 let dialog = adw::AlertDialog::builder()
                     .heading("Save the queue as a playlist")
@@ -1691,7 +1842,9 @@ impl Ui {
             Command::QueueMove(a, b) => {
                 self.player.borrow_mut().move_item(a, b)?;
                 self.queue_motion.set(Some((a, b)));
-                self.render();
+                if *self.view.borrow() != View::Now || !self.refresh_now_queue() {
+                    self.render();
+                }
                 self.queue_motion.set(None);
             }
             Command::QueueRemove(i) => {
@@ -1770,6 +1923,78 @@ impl Ui {
             Command::Raise => self.window.present(),
         }
         Ok(())
+    }
+    fn playlists_dialog(&self) {
+        if let Some(d) = self
+            .playlists_dialog
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+        {
+            self.populate_playlists_dialog(&d);
+            return;
+        }
+        let dialog = adw::Dialog::builder()
+            .title("Saved playlists")
+            .content_width(520)
+            .content_height(440)
+            .build();
+        self.populate_playlists_dialog(&dialog);
+        self.playlists_dialog.replace(Some(dialog.downgrade()));
+        dialog.present(Some(&self.window));
+    }
+    fn populate_playlists_dialog(&self, dialog: &adw::Dialog) {
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::new());
+        let saved = playlist::list_saved();
+        if saved.is_empty() {
+            let empty = adw::StatusPage::builder()
+                .title("No saved playlists")
+                .description("Save the current queue from the Queue tab in Now playing.")
+                .icon_name("view-list-symbolic")
+                .vexpand(true)
+                .build();
+            view.set_content(Some(&empty));
+        } else {
+            let page = adw::PreferencesPage::new();
+            let group = adw::PreferencesGroup::builder()
+                .description("Stored in FLACker's data folder, separate from your music.")
+                .build();
+            for (name, path) in saved {
+                let row = adw::ActionRow::builder().title(name).build();
+                let play = icon_button("media-playback-start-symbolic", "Play playlist");
+                play.add_css_class("flat");
+                play.set_valign(gtk::Align::Center);
+                let s = self.sender.clone();
+                let p = path.clone();
+                let d = dialog.downgrade();
+                play.connect_clicked(move |_| {
+                    let _ = s.send(Command::OpenPaths(vec![p.clone()]));
+                    if let Some(d) = d.upgrade() {
+                        d.close();
+                    }
+                });
+                let append = icon_button("list-add-symbolic", "Add playlist to queue");
+                append.add_css_class("flat");
+                append.set_valign(gtk::Align::Center);
+                connect(
+                    &append,
+                    &self.sender,
+                    Command::AppendPaths(vec![path.clone()]),
+                );
+                let delete = icon_button("user-trash-symbolic", "Delete playlist");
+                delete.add_css_class("flat");
+                delete.set_valign(gtk::Align::Center);
+                connect(&delete, &self.sender, Command::DeletePlaylist(path));
+                row.add_suffix(&play);
+                row.add_suffix(&append);
+                row.add_suffix(&delete);
+                group.add(&row);
+            }
+            page.add(&group);
+            view.set_content(Some(&page));
+        }
+        dialog.set_child(Some(&view));
     }
     fn preferences(&self) {
         let win = adw::PreferencesDialog::builder()
@@ -1944,28 +2169,44 @@ impl Ui {
 thread_local! {
     /// The window's controller, for the wake-up hook of the command channels.
     static CURRENT: RefCell<std::rc::Weak<Ui>> = const { RefCell::new(std::rc::Weak::new()) };
+    /// Keeps the controller alive while idle (zero periodic timers running); cleared on destroy.
+    static ALIVE: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
 }
 
-/// Wake-up hook: runs on the main loop right after a command or scan event is sent.
+/// Wake-up hook: runs on the main loop right after a command, bus message or worker finishes.
 fn dispatch() {
     crate::wake::drained();
     if let Some(ui) = CURRENT.with(|c| c.borrow().upgrade()) {
         ui.drain();
-        ui.refresh_transport();
-        // Play pressed while the tick idles slowly: restart it at the fast pace now.
-        if ui.tick_interval() < ui.tick_pace.get() {
-            ui.tick_generation
-                .set(ui.tick_generation.get().wrapping_add(1));
-            schedule_tick(&ui);
-        }
+        ui.poll_workers_and_player();
+        ui.experience_tick();
+        sync_tick(&ui);
     }
 }
 
-/// The periodic tick, rescheduled each time at the pace `tick_interval` asks for. Each chain
-/// carries a generation; starting a new chain (to speed up) quietly ends the old one.
+/// Start, speed up or stop the periodic tick whenever `tick_interval` changes.
+fn sync_tick(ui: &Rc<Ui>) {
+    let desired = ui.tick_interval();
+    let current = ui.tick_pace.get();
+    let needs_change = match (current, desired) {
+        (None, Some(_)) | (Some(_), None) => true,
+        (Some(cur), Some(next)) => next < cur,
+        (None, None) => false,
+    };
+    if needs_change {
+        ui.tick_generation
+            .set(ui.tick_generation.get().wrapping_add(1));
+        schedule_tick(ui);
+    }
+}
+
+/// The periodic tick, rescheduled only while playback advances or UI smoke tests run.
 fn schedule_tick(ui: &Rc<Ui>) {
-    let interval = ui.tick_interval();
-    ui.tick_pace.set(interval);
+    let Some(interval) = ui.tick_interval() else {
+        ui.tick_pace.set(None);
+        return;
+    };
+    ui.tick_pace.set(Some(interval));
     let generation = ui.tick_generation.get();
     let keep = ui.clone();
     glib::timeout_add_local_once(interval, move || {

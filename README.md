@@ -17,7 +17,7 @@ There is also a native [FLACker for Android](https://github.com/gap19/flacker-an
 - **Lyrics:** static, selectable text from FLAC tags or matching `.txt`, `.lrc`, `.srt`, `.vtt`, `.lyrics` and `.text` files (UTF-8, UTF-16 and legacy Latin-1). Timestamps are hidden, never invented.
 - **Focus Mode:** large artwork, timeline and transport in a window of its own, with lyrics on demand and fullscreen.
 - **Edition sheet:** dates, label, catalog number, credits and every tag of the file, without guessing missing fields.
-- **Queue:** play next, add to queue, reorder and remove upcoming tracks without interrupting audio; local M3U8 playlists.
+- **Queue:** play next, add to queue, reorder and remove upcoming tracks without interrupting audio; manage saved local M3U8 playlists (play, append, delete).
 - **Desktop integration:** GNOME media controls (MPRIS), media keys, light/dark/system themes, optional stereo meter, listening history and output device selection.
 
 FLAC is the only audio format. CUE sheets, logs and data tracks are left alone.
@@ -29,13 +29,13 @@ Prebuilt x86_64 packages are in [`dist/`](dist/). Check them against `dist/SHA25
 **Fedora 44 or newer**
 
 ```sh
-sudo dnf install ./dist/flacker-1.0.0-1.fc44.x86_64.rpm
+sudo dnf install ./dist/flacker-1.1.0-1.fc44.x86_64.rpm
 ```
 
 **Debian 13 (trixie) or newer, Ubuntu 25.04 or newer**
 
 ```sh
-sudo apt install ./dist/flacker_1.0.0-1_amd64.deb
+sudo apt install ./dist/flacker_1.1.0-1_amd64.deb
 ```
 
 Then open **FLACker** from the application menu. On first launch it reads the system Music folder (falling back to `~/Music`); more folders can be added in Preferences. The library is indexed at startup or when you choose **Refresh library**; there is no background folder watching.
@@ -72,10 +72,14 @@ Packages:
 | Shortcut | Action |
 |---|---|
 | Space | Play / pause (outside text fields) |
+| M | Mute / unmute (outside text fields) |
 | Ctrl+F | Search |
 | Ctrl+O | Open a FLAC file or M3U playlist |
+| Ctrl+Shift+P | Saved playlists |
 | Ctrl+J | Now playing |
 | Ctrl+Shift+F | Focus Mode (F11 fullscreen, Esc leaves) |
+| Ctrl+, | Preferences |
+| Ctrl+R / F5 | Refresh library |
 | Alt+← / Alt+→ | Previous / next track |
 | Ctrl+Q | Quit |
 

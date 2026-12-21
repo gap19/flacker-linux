@@ -42,6 +42,31 @@ pub fn read(path: &Path) -> io::Result<Vec<PathBuf>> {
     }
     Ok(result)
 }
+pub fn list_saved() -> Vec<(String, PathBuf)> {
+    let dir = crate::storage::data_dir().join("playlists");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !e.file_type().is_ok_and(|t| t.is_file()) {
+                return None;
+            }
+            if !p
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("m3u8") || x.eq_ignore_ascii_case("m3u"))
+            {
+                return None;
+            }
+            let name = p.file_stem()?.to_string_lossy().into_owned();
+            Some((name, p))
+        })
+        .collect();
+    items.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    items
+}
 pub fn write(path: &Path, tracks: &[crate::model::Track]) -> io::Result<()> {
     let mut body = String::from("#EXTM3U\n");
     for t in tracks {

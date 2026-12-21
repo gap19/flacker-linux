@@ -72,9 +72,36 @@ pub struct Album {
     pub title: String,
     pub artist: String,
     pub year: String,
+    pub original_year: String,
+    pub artist_lower: String,
+    pub title_lower: String,
+    pub search_key: String,
     pub tracks: Vec<Track>,
 }
 impl Album {
+    pub fn new(
+        key: String,
+        title: String,
+        artist: String,
+        year: String,
+        original_year: String,
+        tracks: Vec<Track>,
+    ) -> Self {
+        let artist_lower = artist.to_lowercase();
+        let title_lower = title.to_lowercase();
+        let search_key = format!("{} {} {}", artist_lower, title_lower, year);
+        Self {
+            key,
+            title,
+            artist,
+            year,
+            original_year,
+            artist_lower,
+            title_lower,
+            search_key,
+            tracks,
+        }
+    }
     pub fn duration(&self) -> f64 {
         self.tracks.iter().map(|t| t.duration).sum()
     }

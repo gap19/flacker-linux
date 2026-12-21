@@ -2,6 +2,18 @@
 
 All notable changes to FLACker for Linux are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 — 2026-12-21
+
+Performance, lightness, design and workflow update.
+
+- **Instant startup and lighter boot:** loads the cached SQLite library snapshot immediately while verifying folders in the background, and validates bundled fonts in $O(1)$ without re-reading or hashing them on every launch. Removed the unused italic font file (~234 KiB smaller binary and packages).
+- **Event-driven loop (zero idle polling):** GStreamer bus messages, artwork workers and lyrics loading now wake the main loop directly; eliminated the 15 ms artwork pump and permanent gallery polling timer, and paused the periodic UI tick completely when playback is stopped or paused.
+- **Faster artwork pipeline:** two prioritized worker threads (visible requests always preempt background warming), direct in-memory decode on cache miss (no double PNG encode/decode), fast PNG compression, shared disk caches for external folder covers, content-hash texture deduplication (skipping self-crossfades within an album), $O(1)$ cache lookups and skipping FLAC reads when no cover/lyrics tag exists.
+- **Smoother browsing and memory savings:** precomputed lowercase album search/sort keys, cached genre/year filter catalog, debounced search, zero-allocation virtualized `IndexModel` for track and queue lists, $O(1)$ row tracking, in-place queue updates on Now playing, and non-blocking coalesced background persistence during playback.
+- **Saved playlists manager:** browse, play, append and delete playlists stored in FLACker's data folder from the main menu (`Ctrl+Shift+P`) or the Queue tab.
+- **Consistent filters and interface polish:** Artists view respects active filters with quick clear controls; album grid and dock hover states, subtle sleeve border framing, dock mute button with scroll-wheel volume and `M` shortcut, `Ctrl+,` / `Ctrl+R` / `F5` GNOME shortcuts, ballistic peak-hold stereo meter, clamped lyrics with Shuffle/Repeat in Focus Mode, and a structured editorial Edition details sheet with clipboard copy.
+- **MPRIS fix:** `CanGoNext` and `CanGoPrevious` now account for shuffle cycles, play-next priority and playback history.
+
 ## 1.0.0 — 2026-10-01
 
 First public release.

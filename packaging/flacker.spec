@@ -1,5 +1,5 @@
 Name:           flacker
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Offline high-resolution FLAC player for GNOME
 License:        GPL-3.0-or-later AND OFL-1.1
@@ -63,5 +63,10 @@ make install DESTDIR=%{buildroot} PREFIX=%{_prefix}
 %{_datadir}/metainfo/io.github.gap19.FLACker.metainfo.xml
 
 %changelog
+* Mon Dec 21 2026 Gabriel Aleixo <gabriel@aleixo.net> - 1.1.0-1
+- Instant cached library startup, event-driven playback and artwork pipeline,
+  saved playlists manager, consistent artist filters, mute and GNOME shortcuts,
+  ballistic stereo meter, editorial edition sheet and MPRIS fixes.
+
 * Thu Oct 01 2026 Gabriel Aleixo <gabriel@aleixo.net> - 1.0.0-1
 - First public release.

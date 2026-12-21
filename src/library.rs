@@ -1,10 +1,11 @@
 use crate::wake::Sender;
 use crate::{
+    collection::{FilterCatalog, year as valid_year},
     flac,
     model::{Album, Track},
     playlist,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -17,6 +18,11 @@ use std::{
 };
 #[derive(Debug)]
 pub enum ScanEvent {
+    Cached {
+        tracks: Vec<Track>,
+        albums: Vec<Album>,
+        catalog: FilterCatalog,
+    },
     Progress(usize),
     Done(ScanReport),
     Failed(String),
@@ -26,6 +32,7 @@ pub struct ScanReport {
     pub tracks: Vec<Track>,
     /// Albums built from `tracks` in the scan thread, so the interface never builds them.
     pub albums: Vec<Album>,
+    pub catalog: FilterCatalog,
     pub errors: Vec<String>,
     pub cached: usize,
     pub parsed: usize,
@@ -253,17 +260,20 @@ pub fn scan(
             break;
         }
     }
-    report.tracks.sort_by(|a, b| {
-        a.album_artist
-            .to_lowercase()
-            .cmp(&b.album_artist.to_lowercase())
-            .then(a.date.cmp(&b.date))
-            .then(a.album.cmp(&b.album))
-            .then(a.disc.cmp(&b.disc))
-            .then(a.number.cmp(&b.number))
-            .then(a.path.cmp(&b.path))
-    });
+    sort_tracks(&mut report.tracks);
     Ok(report)
+}
+fn sort_tracks(tracks: &mut [Track]) {
+    tracks.sort_by_cached_key(|t| {
+        (
+            t.album_artist.to_lowercase(),
+            t.date.clone(),
+            t.album.clone(),
+            t.disc,
+            t.number,
+            t.path.clone(),
+        )
+    });
 }
 /// Tracks remembered for a root, used when the root cannot be read right now.
 fn cached_tracks(c: &Connection, root: &Path) -> Result<Vec<Track>, String> {
@@ -278,6 +288,67 @@ fn cached_tracks(c: &Connection, root: &Path) -> Result<Vec<Track>, String> {
         .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
         .collect())
 }
+fn load_cached_snapshot(
+    roots: &[PathBuf],
+    db: &Path,
+    cancel: &AtomicBool,
+) -> Option<(Vec<Track>, Vec<Album>, FilterCatalog)> {
+    if !db.is_file() || roots.is_empty() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = c.busy_timeout(std::time::Duration::from_secs(2));
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+    for configured in roots {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let resolved = configured.canonicalize().ok().unwrap_or_else(|| {
+            c.query_row(
+                "SELECT resolved FROM roots WHERE configured=?1",
+                [configured.to_string_lossy()],
+                |r| r.get::<_, String>(0),
+            )
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| configured.clone())
+        });
+        let cached = cached_tracks(&c, &resolved).ok()?;
+        for t in cached {
+            if t.metadata_version >= crate::flac::METADATA_VERSION && seen.insert(t.path.clone()) {
+                tracks.push(t);
+            }
+        }
+    }
+    if tracks.is_empty() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    sort_tracks(&mut tracks);
+    let albums = albums(&tracks);
+    let catalog = catalog(&tracks);
+    (!cancel.load(Ordering::Relaxed)).then_some((tracks, albums, catalog))
+}
+pub fn catalog(tracks: &[Track]) -> FilterCatalog {
+    let mut genres: Vec<String> = tracks
+        .iter()
+        .flat_map(|t| t.genres.iter())
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .collect();
+    genres.sort_by_cached_key(|s| s.to_lowercase());
+    genres.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    genres.insert(0, String::new());
+    let mut years: Vec<String> = tracks
+        .iter()
+        .flat_map(|t| [valid_year(&t.date), valid_year(&t.original_date)])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    years.sort();
+    years.dedup();
+    years.insert(0, String::new());
+    FilterCatalog { genres, years }
+}
 pub fn start_scan(
     roots: Vec<PathBuf>,
     db: PathBuf,
@@ -285,11 +356,19 @@ pub fn start_scan(
     cancel: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
+        if let Some((tracks, albums, catalog)) = load_cached_snapshot(&roots, &db, &cancel) {
+            let _ = sender.send(ScanEvent::Cached {
+                tracks,
+                albums,
+                catalog,
+            });
+        }
         let e = match scan(&roots, &db, &cancel, Some(&sender)) {
             Ok(mut r) => {
                 // Grouping reads every album's playlist: done here, off the interface thread.
                 if !r.cancelled {
                     r.albums = albums(&r.tracks);
+                    r.catalog = catalog(&r.tracks);
                 }
                 ScanEvent::Done(r)
             }
@@ -329,21 +408,23 @@ pub fn albums(tracks: &[Track]) -> Vec<Album> {
             }
         }
         let first = &ts[0];
-        albums.push(Album {
+        let year = first.date.chars().take(4).collect();
+        let original_year = valid_year(&first.original_date).to_string();
+        albums.push(Album::new(
             key,
-            title: first.album.clone(),
-            artist: first.album_artist.clone(),
-            year: first.date.chars().take(4).collect(),
-            tracks: ts,
-        });
+            first.album.clone(),
+            first.album_artist.clone(),
+            year,
+            original_year,
+            ts,
+        ));
     }
     albums.sort_by(|a, b| {
-        a.artist
-            .to_lowercase()
-            .cmp(&b.artist.to_lowercase())
-            .then(a.year.cmp(&b.year))
-            .then(a.title.cmp(&b.title))
-            .then(a.key.cmp(&b.key))
+        a.artist_lower
+            .cmp(&b.artist_lower)
+            .then_with(|| a.year.cmp(&b.year))
+            .then_with(|| a.title_lower.cmp(&b.title_lower))
+            .then_with(|| a.key.cmp(&b.key))
     });
     albums
 }

@@ -17,11 +17,6 @@
       "sha256": "7776ddb9f3eb58683e59f28d558d8896b768c2d0c80799fb3f1c56c54dfd98c9"
     },
     {
-      "file": "SourceSans3-It.otf",
-      "url": "https://raw.githubusercontent.com/adobe-fonts/source-sans/87b37a2daaed80fcb8e8ccb0085c4d72ddade12e/OTF/SourceSans3-It.otf",
-      "sha256": "430b9f0eb1170be0981706d14b6cf87122efba9d86c373bbdf69daf276421462"
-    },
-    {
       "file": "LeagueGothic-OFL.txt",
       "url": "https://github.com/theleagueof/league-gothic/releases/download/1.601/LeagueGothic-1.601.tar.xz",
       "archive_path": "LeagueGothic-1.601/OFL.md",
